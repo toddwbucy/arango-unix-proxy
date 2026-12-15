@@ -4,7 +4,7 @@
 // allowing document CRUD operations, imports, and collection/index management.
 //
 // Environment variables:
-//   - LISTEN_SOCKET: Path for the proxy socket (default: /run/arango-proxy/readwrite.sock)
+//   - LISTEN_SOCKET: Path for the proxy socket (default: /run/arango-proxy/readwrite.sock; the example unit sets /run/arango-rwproxy/readwrite.sock)
 //   - LISTEN_SOCKET_MODE: Octal socket mode (default: 0600)
 //   - LISTEN_SOCKET_GROUP: Group name to own the socket (default: the process group)
 //   - UPSTREAM_SOCKET: Path to ArangoDB socket (default: /run/arangodb3/arangodb.sock)

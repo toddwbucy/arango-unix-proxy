@@ -229,6 +229,9 @@ func (p *UnixReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer resp.Body.Close()
 
 	copyHeaders(w.Header(), resp.Header)
+	// Only this proxy may set the marker; an upstream copy would let
+	// ArangoDB's own 403 pass for a proxy refusal (ruling S11).
+	w.Header().Del("X-Arango-Proxy")
 	w.WriteHeader(resp.StatusCode)
 	if _, err := io.Copy(w, resp.Body); err != nil {
 		log.Printf("warning: failed to copy upstream response: %v", err)

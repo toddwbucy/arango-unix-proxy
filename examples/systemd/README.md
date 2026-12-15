@@ -68,11 +68,11 @@ per socket, name it in `LISTEN_SOCKET_GROUP`, and make the proxy's own user a
 member (a failed group change stops the proxy at startup, naming the group):
 
 ```bash
-sudo groupadd arango-ro-clients
-sudo groupadd arango-rw-clients
-sudo usermod -a -G arango-ro-clients,arango-rw-clients arango-proxy
-sudo usermod -a -G arango-ro-clients  reader-user
-sudo usermod -a -G arango-rw-clients  writer-user
+sudo groupadd arango-ro
+sudo groupadd arango-rw
+sudo usermod -a -G arango-ro,arango-rw arango-proxy
+sudo usermod -a -G arango-ro  reader-user
+sudo usermod -a -G arango-rw  writer-user
 ```
 
 Do not add a client to the `arangodb` group (the server socket's group) or to

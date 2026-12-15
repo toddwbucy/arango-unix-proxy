@@ -672,3 +672,36 @@ func TestApplySocketSettings(t *testing.T) {
 		}
 	})
 }
+
+// An upstream 403 that carries the marker must reach the client without it,
+// or ArangoDB's own refusal would pass for the proxy's.
+func TestServeHTTP_UpstreamMarkerNotRelayed(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "up.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Arango-Proxy", "refused")
+		w.WriteHeader(http.StatusForbidden)
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	for name, tc := range map[string]struct {
+		allow AllowFunc
+		path  string
+	}{
+		"roproxy": {AllowReadOnly, "/_api/version"},
+		"rwproxy": {AllowReadWrite, "/_db/x/_api/version"},
+	} {
+		rec := httptest.NewRecorder()
+		NewUnixReverseProxy(sock, tc.allow).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("%s: status = %d, want upstream's 403", name, rec.Code)
+		}
+		if got := rec.Header().Get("X-Arango-Proxy"); got != "" {
+			t.Errorf("%s: relayed X-Arango-Proxy = %q, want none", name, got)
+		}
+	}
+}

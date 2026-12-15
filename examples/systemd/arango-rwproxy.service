@@ -13,7 +13,7 @@ RestartSec=5
 # Socket configuration
 Environment=LISTEN_SOCKET=/run/arango-rwproxy/readwrite.sock
 Environment=LISTEN_SOCKET_MODE=0660
-Environment=LISTEN_SOCKET_GROUP=arango-rw-clients
+Environment=LISTEN_SOCKET_GROUP=arango-rw
 Environment=UPSTREAM_SOCKET=/run/arangodb3/arangodb.sock
 Environment=PROXY_CLIENT_TIMEOUT_SECONDS=120
 Environment=PROXY_DIAL_TIMEOUT_SECONDS=10

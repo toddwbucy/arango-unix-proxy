@@ -61,11 +61,17 @@ go build -o bin/rwproxy ./cmd/rwproxy
 
 ## Configuration
 
+The example units under `examples/systemd/` define the HADES layout:
+`/run/arango-roproxy/readonly.sock` and `/run/arango-rwproxy/readwrite.sock`.
+That is where HADES looks. The binary defaults are the older single-directory
+layout (`/run/arango-proxy/`), used only when `LISTEN_SOCKET` is unset; they
+are kept so an existing deployment does not move.
+
 Both proxies are configured via environment variables:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `LISTEN_SOCKET` | `/run/arango-proxy/readonly.sock` (ro) or `/run/arango-proxy/readwrite.sock` (rw) | Path for the proxy socket |
+| `LISTEN_SOCKET` | binary default `/run/arango-proxy/readonly.sock` (ro) or `/run/arango-proxy/readwrite.sock` (rw); the example units set `/run/arango-roproxy/readonly.sock` and `/run/arango-rwproxy/readwrite.sock` | Path for the proxy socket |
 | `UPSTREAM_SOCKET` | `/run/arangodb3/arangodb.sock` | Path to ArangoDB's Unix socket |
 | `LISTEN_SOCKET_MODE` | `0660` (ro), `0600` (rw) | Octal socket mode |
 | `LISTEN_SOCKET_GROUP` | unset | Group name that owns the socket |
@@ -87,13 +93,15 @@ Checked before any route is tried:
   Database names contain only letters, digits, `_` and `-`.
 - **`/_api/user` and `/_admin`**: every method, GET included, including the
   web UI at `/_admin/aardvark`. Operators use the server socket for that.
-- **Failed or oversized body reads**: answered 413 and nothing is forwarded.
+- **Failed or oversized body reads**: answered 413 (no `X-Arango-Proxy`
+  header; the spec limits the marker to 403 and 502) and nothing is forwarded.
   An unread body goes upstream with the client's own `Content-Length`.
 
 Refusals answer 403 with the header `X-Arango-Proxy: refused` and the same
 body text as before. An unreachable ArangoDB answers 502 with
 `X-Arango-Proxy: upstream-unavailable`. A 403 without the header is
-ArangoDB's own (a missing grant).
+ArangoDB's own (a missing grant). The proxy deletes the header from
+upstream responses, so only it can set it.
 
 #### Why the path rule differs from the design spec
 
@@ -121,7 +129,7 @@ body must be exactly one valid JSON object; anything else is refused (there
 is no raw-byte fallback scan any more: it failed open on bodies a different
 parser would read). The `query` field is tokenized and refused if any token
 matches a blocked keyword (case-insensitively). A body larger than the limit
-is refused outright.
+is answered 413 and nothing is forwarded. That 413 carries no `X-Arango-Proxy` header: the marker is only for the proxy's 403 refusals and its 502, which is all HADES reads.
 
 To prevent **parser-differential write smuggling**, a cursor body is rejected
 when it contains more than one top-level `query` key, including case variants
@@ -149,7 +157,7 @@ On `_system` (a `/_db/_system/` prefix, or no prefix) that database creation
 is the only write. A `_system` cursor POST gets the keyword scan like the
 read-only proxy, with a 1 MiB peek (over that: 413).
 
-Socket mode: `0600` by default.
+Socket mode: `0600` by default in the binary; the example unit sets `0660` and `LISTEN_SOCKET_GROUP=arango-rw` so group members can connect.
 
 ### Socket mode and group
 
@@ -169,13 +177,13 @@ See `examples/systemd/` for production systemd service files with security harde
 
 ```bash
 # Start read-only proxy
-UPSTREAM_SOCKET=/var/run/arangodb3/arangodb.sock \
-LISTEN_SOCKET=/var/run/arango-proxy/readonly.sock \
+UPSTREAM_SOCKET=/run/arangodb3/arangodb.sock \
+LISTEN_SOCKET=/run/arango-roproxy/readonly.sock \
 ./bin/roproxy
 
 # Start read-write proxy
-UPSTREAM_SOCKET=/var/run/arangodb3/arangodb.sock \
-LISTEN_SOCKET=/var/run/arango-proxy/readwrite.sock \
+UPSTREAM_SOCKET=/run/arangodb3/arangodb.sock \
+LISTEN_SOCKET=/run/arango-rwproxy/readwrite.sock \
 ./bin/rwproxy
 ```
 
@@ -185,12 +193,12 @@ Clients connect via the proxy socket instead of directly to ArangoDB:
 
 ```bash
 # Using curl with Unix socket
-curl --unix-socket /var/run/arango-proxy/readonly.sock \
+curl --unix-socket /run/arango-roproxy/readonly.sock \
   http://localhost/_api/version
 
 # Using arangosh
 arangosh --server.protocol unix \
-  --server.endpoint unix:///var/run/arango-proxy/readonly.sock
+  --server.endpoint unix:///run/arango-roproxy/readonly.sock
 ```
 
 ## Architecture
@@ -198,12 +206,13 @@ arangosh --server.protocol unix \
 ```
                     +-----------------+
   Client --------> | Read-Only Proxy | ------+
- (group member)    | (0660 socket)   |       |
+ (group member)    | (0660 in unit)  |       |
                    +-----------------+       |      +------------+
                                              +----> | ArangoDB   |
                    +-----------------+       |      | (upstream) |
   Client --------> | Read-Write Proxy| ------+      +------------+
- (owner only)      | (0600 socket)   |
+ (group arango-rw) | (0600 default,  |
+                   |  0660 in unit)  |
                    +-----------------+
 ```
 
