@@ -5,14 +5,18 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"os/user"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,7 +34,9 @@ const (
 	DefaultRWListenSocket = "/run/arango-proxy/readwrite.sock"
 
 	// ROSocketPermissions are the default permissions for read-only sockets.
-	ROSocketPermissions = 0o640
+	// 0640 never let a group member connect: connecting to a Unix socket
+	// needs write permission on it.
+	ROSocketPermissions = 0o660
 
 	// RWSocketPermissions are the default permissions for read-write sockets.
 	RWSocketPermissions = 0o600
@@ -48,10 +54,6 @@ const (
 	// DefaultIdleTimeout is the maximum amount of time to wait for the next request.
 	DefaultIdleTimeout = 120 * time.Second
 )
-
-// cursorPathRegexp matches ArangoDB cursor API paths.
-// Database names are restricted to alphanumeric characters, underscores, and hyphens.
-var cursorPathRegexp = regexp.MustCompile(`^(/_db/[a-zA-Z0-9_-]+)?/_api/cursor(?:/[0-9]+)?$`)
 
 var hopByHopHeaders = []string{
 	"Connection",
@@ -132,6 +134,9 @@ func newUnixTransport(socketPath string) *http.Transport {
 func (p *UnixReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var cachedBody []byte
 	bodyConsumed := false
+	// A failed read leaves a cut body; forwarding it would send ArangoDB a
+	// request that differs from what the client wrote.
+	bodyReadFailed := false
 
 	bodyReader := func(limit int64) ([]byte, error) {
 		if bodyConsumed {
@@ -144,6 +149,7 @@ func (p *UnixReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			bodyConsumed = true
 		}()
+		bodyReadFailed = true
 
 		// Enforce maximum body size limit to prevent memory exhaustion
 		effectiveLimit := limit
@@ -157,8 +163,10 @@ func (p *UnixReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_ = r.Body.Close()
 			return nil, err
 		}
+		bodyReadFailed = false
 		if lr.N <= 0 {
 			_ = r.Body.Close()
+			bodyReadFailed = true
 			return nil, fmt.Errorf("request body exceeds inspection limit (%d bytes)", effectiveLimit)
 		}
 
@@ -169,11 +177,21 @@ func (p *UnixReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return cachedBody, nil
 	}
 
-	if err := p.allowFunc(r, bodyReader); err != nil {
+	allowErr := p.allowFunc(r, bodyReader)
+	if bodyReadFailed {
+		if r.Body != nil {
+			_ = r.Body.Close()
+		}
+		http.Error(w, "request body could not be read in full", http.StatusRequestEntityTooLarge)
+		return
+	}
+	if err := allowErr; err != nil {
 		// Ensure body is closed on early return to prevent resource leaks
 		if r.Body != nil && !bodyConsumed {
 			_ = r.Body.Close()
 		}
+		// HADES tells the proxy's refusals from ArangoDB's own 403s by this header.
+		w.Header().Set("X-Arango-Proxy", "refused")
 		http.Error(w, err.Error(), http.StatusForbidden)
 		return
 	}
@@ -185,30 +203,52 @@ func (p *UnixReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		upstreamBody = r.Body
 	}
 
-	upstreamURL := buildUpstreamURL(r)
-	upstreamReq, err := http.NewRequestWithContext(r.Context(), r.Method, upstreamURL, upstreamBody)
+	upstreamReq, err := http.NewRequestWithContext(r.Context(), r.Method, "http://arangodb/", upstreamBody)
 	if err != nil {
 		http.Error(w, "failed to build upstream request", http.StatusInternalServerError)
 		return
 	}
+	// Set the URL as a struct rather than a string: parsing a string built
+	// from the decoded path would decode it a second time.
+	upstreamReq.URL = buildUpstreamURL(r)
 
 	copyHeaders(upstreamReq.Header, r.Header)
 	if bodyConsumed {
 		upstreamReq.ContentLength = int64(len(cachedBody))
+	} else {
+		// NewRequest cannot size an arbitrary reader and would send it
+		// chunked; keep the client's length (-1 stays chunked).
+		upstreamReq.ContentLength = r.ContentLength
 	}
 
 	resp, err := p.client.Do(upstreamReq)
 	if err != nil {
+		// The marker means "try again later", which is only safe to say when
+		// nothing was sent: a refused or missing socket. A timeout or a reset
+		// after the request went out may have been executed (S17/M2).
+		if dialFailed(err) {
+			w.Header().Set("X-Arango-Proxy", "upstream-unavailable")
+		}
 		http.Error(w, fmt.Sprintf("upstream error: %v", err), http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
 
 	copyHeaders(w.Header(), resp.Header)
+	// Only this proxy may set the marker; an upstream copy would let
+	// ArangoDB's own 403 pass for a proxy refusal (ruling S11).
+	w.Header().Del("X-Arango-Proxy")
 	w.WriteHeader(resp.StatusCode)
 	if _, err := io.Copy(w, resp.Body); err != nil {
 		log.Printf("warning: failed to copy upstream response: %v", err)
 	}
+}
+
+// dialFailed reports whether err is a failure to connect to the upstream
+// socket, before any request bytes were written.
+func dialFailed(err error) bool {
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial"
 }
 
 func copyHeaders(dst, src http.Header) {
@@ -253,15 +293,22 @@ func cloneHeader(src http.Header) http.Header {
 	return cloned
 }
 
-func buildUpstreamURL(r *http.Request) string {
-	var builder strings.Builder
-	builder.WriteString("http://arangodb")
-	builder.WriteString(r.URL.Path)
-	if raw := r.URL.RawQuery; raw != "" {
-		builder.WriteByte('?')
-		builder.WriteString(raw)
+// buildUpstreamURL returns the upstream URL with the client's own escaping.
+// The allow functions decide on the once-decoded r.URL.Path. ArangoDB routes
+// the /_db/ root, database name, API root and handler name on the raw path,
+// and decodes the route parameters after them once; parsePath refuses an
+// escape in those structural segments, so the two agree only if the path goes
+// upstream exactly as the client escaped it. Writing the decoded path into a
+// string to be parsed again turned %2575ser into %75ser, which ArangoDB then
+// read as "user".
+func buildUpstreamURL(r *http.Request) *url.URL {
+	return &url.URL{
+		Scheme:   "http",
+		Host:     "arangodb",
+		Path:     r.URL.Path,
+		RawPath:  r.URL.RawPath,
+		RawQuery: r.URL.RawQuery,
 	}
-	return builder.String()
 }
 
 // RemoveIfExists removes a file if it exists, fatally logging on other errors.
@@ -280,11 +327,39 @@ func EnsureParentDir(path string) error {
 	return os.MkdirAll(dir, 0o750)
 }
 
-// EnsureSocketMode sets the permissions on a socket file.
-func EnsureSocketMode(path string, mode os.FileMode) {
-	if err := os.Chmod(path, mode); err != nil {
-		log.Fatalf("failed to chmod %s: %v", path, err)
+// ApplySocketSettings sets the mode and group of a listening socket. The mode
+// is LISTEN_SOCKET_MODE (octal) or defaultMode; the group is
+// LISTEN_SOCKET_GROUP (a name) or left as it is. A bad value or a failed
+// change is an error naming the value, so the proxy exits at startup instead
+// of serving on a socket nobody expected.
+func ApplySocketSettings(path string, defaultMode os.FileMode) error {
+	mode := defaultMode
+	if v := os.Getenv("LISTEN_SOCKET_MODE"); v != "" {
+		m, err := strconv.ParseUint(v, 8, 32)
+		if err != nil || m > 0o777 {
+			return fmt.Errorf("LISTEN_SOCKET_MODE %q is not an octal mode between 0 and 0777", v)
+		}
+		mode = os.FileMode(m)
 	}
+	// Group first, then mode: the final mode is applied last, so the socket
+	// is never group-open under a group it was not meant to have.
+	if name := os.Getenv("LISTEN_SOCKET_GROUP"); name != "" {
+		grp, err := user.LookupGroup(name)
+		if err != nil {
+			return fmt.Errorf("LISTEN_SOCKET_GROUP %q: %w", name, err)
+		}
+		gid, err := strconv.Atoi(grp.Gid)
+		if err != nil {
+			return fmt.Errorf("LISTEN_SOCKET_GROUP %q has non-numeric gid %q", name, grp.Gid)
+		}
+		if err := os.Chown(path, -1, gid); err != nil {
+			return fmt.Errorf("failed to change group of %s to %q (the proxy user must be a member): %w", path, name, err)
+		}
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		return fmt.Errorf("failed to chmod %s to %04o: %w", path, mode, err)
+	}
+	return nil
 }
 
 // GetEnv returns the value of an environment variable or a fallback default.
@@ -307,9 +382,12 @@ func LogRequests(handler http.Handler) http.Handler {
 	})
 }
 
-// IsCursorPath returns true if the path matches the ArangoDB cursor API pattern.
+// IsCursorPath reports whether the decoded path is an ArangoDB cursor API
+// path: /_api/cursor or /_api/cursor/{digits}, with an optional /_db/{name}
+// prefix. It goes through parsePath, the one parser the allow functions use.
 func IsCursorPath(path string) bool {
-	return cursorPathRegexp.MatchString(path)
+	p, err := parsePath(&url.URL{Path: path})
+	return err == nil && p.isCursor()
 }
 
 // NewServerWithTimeouts creates an HTTP server with sensible timeout defaults.

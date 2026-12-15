@@ -1,8 +1,8 @@
 [Unit]
 Description=ArangoDB Read-Only Unix Socket Proxy
-Documentation=https://github.com/r3d91ll/arango-unix-proxy
+Documentation=https://github.com/toddwbucy/arango-unix-proxy
 After=arangodb3.service
-Requires=arangodb3.service
+Wants=arangodb3.service
 
 [Service]
 Type=simple
@@ -11,14 +11,19 @@ Restart=always
 RestartSec=5
 
 # Socket configuration
-Environment=LISTEN_SOCKET=/run/arango-proxy/readonly.sock
+Environment=LISTEN_SOCKET=/run/arango-roproxy/readonly.sock
+Environment=LISTEN_SOCKET_MODE=0660
+Environment=LISTEN_SOCKET_GROUP=arango-ro
 Environment=UPSTREAM_SOCKET=/run/arangodb3/arangodb.sock
 Environment=PROXY_CLIENT_TIMEOUT_SECONDS=120
 Environment=PROXY_DIAL_TIMEOUT_SECONDS=10
 
 # Runtime directory
-RuntimeDirectory=arango-proxy
-RuntimeDirectoryMode=0750
+# The directory only has to be reachable; the socket mode is the gate.
+RuntimeDirectory=arango-roproxy
+RuntimeDirectoryMode=0755
+# The socket is never open to others before ApplySocketSettings runs.
+UMask=0077
 
 # Security hardening
 User=arango-proxy

@@ -12,8 +12,7 @@ import (
 
 // ForbiddenAQLKeywords are AQL keywords that indicate write operations.
 // These are blocked in read-only mode. It is the single source of truth for
-// the blocklist: both the tokenized JSON-path check and the raw-body fallback
-// scan iterate this map.
+// the blocklist that scanReadOnlyCursor checks the query's tokens against.
 var ForbiddenAQLKeywords = map[string]struct{}{
 	"INSERT":   {},
 	"UPDATE":   {},
@@ -41,7 +40,10 @@ func RunReadOnlyProxy() error {
 	if err != nil {
 		return fmt.Errorf("failed to listen on %s: %w", listenSocket, err)
 	}
-	EnsureSocketMode(listenSocket, ROSocketPermissions)
+	if err := ApplySocketSettings(listenSocket, ROSocketPermissions); err != nil {
+		_ = listener.Close()
+		return err
+	}
 
 	server := NewServerWithTimeouts(LogRequests(proxy))
 
@@ -55,52 +57,51 @@ func RunReadOnlyProxy() error {
 // AllowReadOnly is an AllowFunc that permits only read operations.
 // It allows GET, HEAD, OPTIONS unconditionally, and POST requests to
 // the cursor API only if they don't contain write-operation keywords.
-// DELETE is allowed on cursor paths to permit cursor cleanup.
+// DELETE is allowed on cursor paths to permit cursor cleanup. A path that
+// fails parseAPIPath is refused, and so is every method on /_api/user and
+// /_admin; otherwise a stray slash or an encoded character could reach the
+// user list past refuseUserAndAdmin.
 func AllowReadOnly(r *http.Request, peek BodyPeeker) error {
+	if err := refuseMethodOverride(r); err != nil {
+		return err
+	}
+	if err := refuseContentEncoding(r); err != nil {
+		return err
+	}
+	p, err := parseAPIPath(r)
+	if err != nil {
+		return err
+	}
+	if err := refuseUserAndAdmin(p); err != nil {
+		return err
+	}
+	return allowReadOnlyParsed(r, p, peek, readOnlyCursorPeekLimit)
+}
+
+// allowReadOnlyParsed is the read-only policy on an already parsed path, with
+// the cursor body read up to cursorPeekLimit.
+func allowReadOnlyParsed(r *http.Request, p parsedPath, peek BodyPeeker, cursorPeekLimit int64) error {
 	switch r.Method {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
 		return nil
 	case http.MethodPost:
-		if IsCursorPath(r.URL.Path) {
-			body, err := peek(128 * 1024)
+		if p.isCursor() {
+			if err := refuseNonJSONBody(r); err != nil {
+				return err
+			}
+			body, err := peek(cursorPeekLimit)
 			if err != nil {
 				return err
 			}
-			// Reject ambiguous bodies with more than one top-level "query"
-			// field. Go's encoding/json keeps the last duplicate key, but
-			// ArangoDB may resolve duplicates differently; inspecting one
-			// value while the upstream executes the other would bypass the
-			// keyword scan below. Refuse rather than guess.
-			if count, ok := countTopLevelQueryKeys(body); ok && count > 1 {
-				return fmt.Errorf("ambiguous request: multiple %q fields in cursor body", "query")
-			}
-			var payload struct {
-				Query string `json:"query"`
-			}
-			if err := json.Unmarshal(body, &payload); err == nil && payload.Query != "" {
-				upper := strings.ToUpper(payload.Query)
-				tokens := strings.FieldsFunc(upper, func(r rune) bool {
-					return r < 'A' || r > 'Z'
-				})
-				for _, token := range tokens {
-					if _, forbidden := ForbiddenAQLKeywords[token]; forbidden {
-						return fmt.Errorf("forbidden keyword %q detected in AQL", token)
-					}
-				}
+			// Reading the next batch needs no body; creating a cursor does.
+			if len(bytes.TrimSpace(body)) == 0 && p.isCursorContinuation() {
 				return nil
 			}
-			// Fallback: conservative scan of raw body
-			upper := strings.ToUpper(string(body))
-			for keyword := range ForbiddenAQLKeywords {
-				if strings.Contains(upper, keyword) {
-					return fmt.Errorf("forbidden keyword %q detected in request body", keyword)
-				}
-			}
-			return nil
+			return scanReadOnlyCursor(body)
 		}
 	case http.MethodDelete:
 		// DELETE on cursor paths is allowed for cursor cleanup
-		if IsCursorPath(r.URL.Path) {
+		if p.isCursor() {
 			return nil
 		}
 	}
@@ -114,8 +115,8 @@ func AllowReadOnly(r *http.Request, peek BodyPeeker) error {
 // would feed the scanner one value while a case-sensitive upstream parser
 // executes the other — the same differential a plain duplicate would cause. It
 // walks the token stream so that nested "query" keys (e.g. inside bindVars or
-// options) are not counted. ok is false when body is not a JSON object, in which
-// case the caller's fallback scanning applies.
+// options) are not counted. ok is false when body is not a JSON object;
+// scanReadOnlyCursor has already refused such a body, since it fails closed.
 func countTopLevelQueryKeys(body []byte) (count int, ok bool) {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	tok, err := dec.Token()
@@ -131,8 +132,8 @@ func countTopLevelQueryKeys(body []byte) (count int, ok bool) {
 	for depth > 0 {
 		t, err := dec.Token()
 		if err != nil {
-			// Malformed/truncated JSON: let the caller's parser and fallback
-			// scan decide; don't claim a definitive count.
+			// Malformed/truncated JSON: don't claim a definitive count.
+			// scanReadOnlyCursor refuses such a body before it gets here.
 			return 0, false
 		}
 		if delim, isDelim := t.(json.Delim); isDelim {

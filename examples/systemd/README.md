@@ -58,14 +58,32 @@ sudo systemctl restart arango-rwproxy
 
 After starting the services, the sockets will be available at:
 
-- **Read-only**: `/run/arango-proxy/readonly.sock`
-- **Read-write**: `/run/arango-proxy/readwrite.sock`
+- **Read-only**: `/run/arango-roproxy/readonly.sock`
+- **Read-write**: `/run/arango-rwproxy/readwrite.sock`
 
-To allow applications to access the read-only socket, add their service users to the `arango-proxy` group:
+Each proxy has its own runtime directory (mode `0755`, only reachable); the
+socket mode is the gate. Connecting to a Unix socket needs write permission on
+it, so a group member needs mode `0660` (the units set it). Create one group
+per socket, name it in `LISTEN_SOCKET_GROUP`, and make the proxy's own user a
+member (a failed group change stops the proxy at startup, naming the group):
 
 ```bash
-sudo usermod -a -G arango-proxy myapp-user
+sudo groupadd arango-ro
+sudo groupadd arango-rw
+sudo usermod -a -G arango-ro,arango-rw arango-proxy
+sudo usermod -a -G arango-ro  reader-user
+sudo usermod -a -G arango-rw  writer-user
 ```
+
+Do not add a client to the `arangodb` group (the server socket's group) or to
+`arango-proxy` (the proxies' own group): either bypasses the proxies. The
+units use `Wants=arangodb3.service`, not `Requires=`, so a database restart
+does not take the proxies down with it.
+
+Refusals carry the header `X-Arango-Proxy: refused` (status 403, body
+unchanged); a failure to reach ArangoDB answers 502 with
+`X-Arango-Proxy: upstream-unavailable`. A 403 without the header came from
+ArangoDB.
 
 ## Security Notes
 

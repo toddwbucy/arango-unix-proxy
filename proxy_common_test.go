@@ -2,12 +2,18 @@ package proxy
 
 import (
 	"bytes"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/user"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestBuildUpstreamURL(t *testing.T) {
@@ -41,13 +47,30 @@ func TestBuildUpstreamURL(t *testing.T) {
 			query:    "waitForSync=true&returnNew=true",
 			expected: "http://arangodb/_api/cursor/12345?waitForSync=true&returnNew=true",
 		},
+		// The client's escaping is kept: decoding and re-parsing would turn
+		// %25XX into %XX, a second decode ArangoDB then performs.
+		{
+			name:     "escaped percent kept",
+			path:     "/_db/x/_api/document/c/k%2541",
+			expected: "http://arangodb/_db/x/_api/document/c/k%2541",
+		},
+		{
+			name:     "escaped colon kept",
+			path:     "/_db/x/_api/document/c/a%3Ab",
+			expected: "http://arangodb/_db/x/_api/document/c/a%3Ab",
+		},
+		{
+			name:     "lowercase escape kept",
+			path:     "/_db/x/_api/document/c/a%3ab",
+			expected: "http://arangodb/_db/x/_api/document/c/a%3ab",
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "http://localhost"+tt.path, nil)
 			req.URL.RawQuery = tt.query
-			result := buildUpstreamURL(req)
+			result := buildUpstreamURL(req).String()
 			if result != tt.expected {
 				t.Errorf("buildUpstreamURL() = %q, want %q", result, tt.expected)
 			}
@@ -381,5 +404,333 @@ func TestNewServerWithTimeouts(t *testing.T) {
 	}
 	if server.IdleTimeout != DefaultIdleTimeout {
 		t.Errorf("IdleTimeout = %v, want %v", server.IdleTimeout, DefaultIdleTimeout)
+	}
+}
+
+// capturedRequest is what the fake upstream saw of one request.
+type capturedRequest struct {
+	Method           string
+	Path             string
+	RequestURI       string // the raw request target, as sent on the wire
+	Header           http.Header
+	ContentLength    int64
+	TransferEncoding []string
+	Body             []byte
+}
+
+// newTestUpstream serves on a Unix socket in t.TempDir() and records every
+// request it receives. The channel is buffered so a handler never blocks.
+func newTestUpstream(t *testing.T) (string, <-chan capturedRequest) {
+	t.Helper()
+	sock := filepath.Join(t.TempDir(), "up.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	ch := make(chan capturedRequest, 16)
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		ch <- capturedRequest{
+			Method:           r.Method,
+			Path:             r.URL.Path,
+			RequestURI:       r.RequestURI,
+			Header:           r.Header.Clone(),
+			ContentLength:    r.ContentLength,
+			TransferEncoding: append([]string(nil), r.TransferEncoding...),
+			Body:             body,
+		}
+		w.WriteHeader(http.StatusOK)
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	return sock, ch
+}
+
+func recvCaptured(t *testing.T, ch <-chan capturedRequest) capturedRequest {
+	t.Helper()
+	select {
+	case c := <-ch:
+		return c
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream received nothing")
+		return capturedRequest{}
+	}
+}
+
+func TestServeHTTP_LargeCursorBodyArrivesWhole(t *testing.T) {
+	sock, ch := newTestUpstream(t)
+	p := NewUnixReverseProxy(sock, AllowReadWrite)
+
+	// 200 KiB of valid JSON, past the 128 KiB peek AllowReadOnly makes. It
+	// arrives whole because rwproxy does not read non-_system cursor bodies
+	// at all.
+	body := []byte(`{"query":"FOR d IN c RETURN d","bindVars":{"pad":"` +
+		strings.Repeat("x", 200*1024) + `"}}`)
+	req := httptest.NewRequest(http.MethodPost, "/_db/x/_api/cursor", bytes.NewReader(body))
+	req.ContentLength = int64(len(body))
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Errorf("status = %d, want 200", rec.Code)
+	}
+	got := recvCaptured(t, ch)
+	if !bytes.Equal(got.Body, body) {
+		t.Errorf("upstream body cut: got %d bytes, want %d", len(got.Body), len(body))
+	}
+	if got.ContentLength != int64(len(body)) {
+		t.Errorf("upstream ContentLength = %d, want %d", got.ContentLength, len(body))
+	}
+	if len(got.TransferEncoding) != 0 {
+		t.Errorf("upstream saw transfer encoding %v, want none", got.TransferEncoding)
+	}
+}
+
+func TestServeHTTP_UnreadBodyKeepsLength(t *testing.T) {
+	sock, ch := newTestUpstream(t)
+	p := NewUnixReverseProxy(sock, AllowReadWrite)
+	payload := `{"_key":"k","v":1}`
+
+	// The document write goes to a non-_system database: rwproxy refuses
+	// writes on _system, and an unprefixed path addresses _system.
+	req := httptest.NewRequest(http.MethodPost, "/_db/x/_api/document/c", strings.NewReader(payload))
+	req.ContentLength = int64(len(payload))
+	p.ServeHTTP(httptest.NewRecorder(), req)
+	got := recvCaptured(t, ch)
+	if got.ContentLength != int64(len(payload)) {
+		t.Errorf("upstream ContentLength = %d, want %d", got.ContentLength, len(payload))
+	}
+	if string(got.Body) != payload {
+		t.Errorf("upstream body = %q, want %q", got.Body, payload)
+	}
+
+	// A body of unknown length must stay chunked.
+	req = httptest.NewRequest(http.MethodPost, "/_db/x/_api/document/c", strings.NewReader(payload))
+	req.ContentLength = -1
+	req.TransferEncoding = []string{"chunked"}
+	p.ServeHTTP(httptest.NewRecorder(), req)
+	got = recvCaptured(t, ch)
+	if got.ContentLength != -1 || len(got.TransferEncoding) == 0 || got.TransferEncoding[0] != "chunked" {
+		t.Errorf("chunked request: ContentLength=%d TransferEncoding=%v, want -1 and [chunked]",
+			got.ContentLength, got.TransferEncoding)
+	}
+	if string(got.Body) != payload {
+		t.Errorf("chunked body = %q, want %q", got.Body, payload)
+	}
+
+	// The same write unprefixed addresses _system and is refused unforwarded.
+	req = httptest.NewRequest(http.MethodPost, "/_api/document/c", strings.NewReader(payload))
+	req.ContentLength = int64(len(payload))
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("unprefixed document write: status = %d, want 403", rec.Code)
+	}
+	select {
+	case got := <-ch:
+		t.Errorf("upstream received a refused request: %s %s", got.Method, got.Path)
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+func TestServeHTTP_FailedBodyReadIs413(t *testing.T) {
+	sock, ch := newTestUpstream(t)
+	// Peeks past the limit, ignores the error, then allows the request.
+	allow := func(r *http.Request, peek BodyPeeker) error {
+		_, _ = peek(10)
+		return nil
+	}
+	p := NewUnixReverseProxy(sock, allow)
+
+	body := strings.Repeat("a", 100)
+	req := httptest.NewRequest(http.MethodPost, "/_api/document/c", strings.NewReader(body))
+	req.ContentLength = int64(len(body))
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("status = %d, want 413", rec.Code)
+	}
+	select {
+	case got := <-ch:
+		t.Errorf("upstream received a request: %+v", got)
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+func TestServeHTTP_RefusalHeader(t *testing.T) {
+	sock, ch := newTestUpstream(t)
+	p := NewUnixReverseProxy(sock, AllowReadOnly)
+
+	req := httptest.NewRequest(http.MethodDelete, "/_db/x/_api/document/c/k", nil)
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", rec.Code)
+	}
+	if got := rec.Header().Get("X-Arango-Proxy"); got != "refused" {
+		t.Errorf("X-Arango-Proxy = %q, want %q", got, "refused")
+	}
+	// The body text is unchanged: the allow function's error, as before.
+	wantErr := AllowReadOnly(httptest.NewRequest(http.MethodDelete, "/_db/x/_api/document/c/k", nil), nil)
+	if wantErr == nil || strings.TrimSpace(rec.Body.String()) != wantErr.Error() {
+		t.Errorf("body = %q, want %v", rec.Body.String(), wantErr)
+	}
+	select {
+	case got := <-ch:
+		t.Errorf("upstream received a refused request: %+v", got)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func TestServeHTTP_UpstreamUnavailableHeader(t *testing.T) {
+	// Nothing listens on this path.
+	sock := filepath.Join(t.TempDir(), "none.sock")
+	p := NewUnixReverseProxy(sock, AllowReadOnly)
+
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/_api/version", nil))
+
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", rec.Code)
+	}
+	if got := rec.Header().Get("X-Arango-Proxy"); got != "upstream-unavailable" {
+		t.Errorf("X-Arango-Proxy = %q, want %q", got, "upstream-unavailable")
+	}
+}
+
+func TestApplySocketSettings(t *testing.T) {
+	cur, err := user.Current()
+	if err != nil {
+		t.Skipf("no current user: %v", err)
+	}
+	grp, err := user.LookupGroupId(cur.Gid)
+	if err != nil {
+		t.Skipf("no group for gid %s: %v", cur.Gid, err)
+	}
+	newFile := func(t *testing.T) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "s.sock")
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	t.Run("mode and group", func(t *testing.T) {
+		path := newFile(t)
+		t.Setenv("LISTEN_SOCKET_MODE", "0660")
+		t.Setenv("LISTEN_SOCKET_GROUP", grp.Name)
+		if err := ApplySocketSettings(path, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o660 {
+			t.Errorf("mode = %o, want 660", fi.Mode().Perm())
+		}
+		if gid := fmt.Sprint(fi.Sys().(*syscall.Stat_t).Gid); gid != cur.Gid {
+			t.Errorf("gid = %s, want %s", gid, cur.Gid)
+		}
+	})
+
+	t.Run("default mode when unset", func(t *testing.T) {
+		path := newFile(t)
+		t.Setenv("LISTEN_SOCKET_MODE", "")
+		t.Setenv("LISTEN_SOCKET_GROUP", "")
+		if err := ApplySocketSettings(path, 0o640); err != nil {
+			t.Fatal(err)
+		}
+		fi, _ := os.Stat(path)
+		if fi.Mode().Perm() != 0o640 {
+			t.Errorf("mode = %o, want 640", fi.Mode().Perm())
+		}
+	})
+
+	t.Run("bad mode names the value", func(t *testing.T) {
+		for _, bad := range []string{"rw", "0999", "1777", "-1"} {
+			path := newFile(t)
+			t.Setenv("LISTEN_SOCKET_MODE", bad)
+			t.Setenv("LISTEN_SOCKET_GROUP", "")
+			err := ApplySocketSettings(path, 0o600)
+			if err == nil || !strings.Contains(err.Error(), bad) {
+				t.Errorf("mode %q: err = %v, want one naming the value", bad, err)
+			}
+		}
+	})
+
+	t.Run("unknown group names the value", func(t *testing.T) {
+		path := newFile(t)
+		t.Setenv("LISTEN_SOCKET_MODE", "")
+		t.Setenv("LISTEN_SOCKET_GROUP", "no-such-group-a4")
+		err := ApplySocketSettings(path, 0o600)
+		if err == nil || !strings.Contains(err.Error(), "no-such-group-a4") {
+			t.Errorf("err = %v, want one naming the group", err)
+		}
+	})
+}
+
+// An upstream 403 that carries the marker must reach the client without it,
+// or ArangoDB's own refusal would pass for the proxy's.
+func TestServeHTTP_UpstreamMarkerNotRelayed(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "up.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Arango-Proxy", "refused")
+		w.WriteHeader(http.StatusForbidden)
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	for name, tc := range map[string]struct {
+		allow AllowFunc
+		path  string
+	}{
+		"roproxy": {AllowReadOnly, "/_api/version"},
+		"rwproxy": {AllowReadWrite, "/_db/x/_api/version"},
+	} {
+		rec := httptest.NewRecorder()
+		NewUnixReverseProxy(sock, tc.allow).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("%s: status = %d, want upstream's 403", name, rec.Code)
+		}
+		if got := rec.Header().Get("X-Arango-Proxy"); got != "" {
+			t.Errorf("%s: relayed X-Arango-Proxy = %q, want none", name, got)
+		}
+	}
+}
+
+func TestServeHTTP_MarkerOnlyWhenDialFailed(t *testing.T) {
+	// Accepts, reads the request, then closes without answering.
+	sock := filepath.Join(t.TempDir(), "cut.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			buf := make([]byte, 4096)
+			_, _ = c.Read(buf)
+			_ = c.Close()
+		}
+	}()
+	rec := httptest.NewRecorder()
+	NewUnixReverseProxy(sock, AllowReadOnly).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/_api/version", nil))
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", rec.Code)
+	}
+	if got := rec.Header().Get("X-Arango-Proxy"); got != "" {
+		t.Errorf("marker = %q after a post-dial failure, want none", got)
 	}
 }
