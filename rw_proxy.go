@@ -5,7 +5,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"strings"
 )
 
 // AllowedRWAPIPaths are the API paths that the read-write proxy allows
@@ -46,17 +45,49 @@ func RunReadWriteProxy() error {
 }
 
 // AllowReadWrite is an AllowFunc that permits read and write operations.
-// It allows all read-only operations plus document CRUD, import, collection,
-// and index management operations.
+//
+// The order matters:
+//  1. A path that fails parseAPIPath is refused, and so is every method on
+//     /_api/user and /_admin.
+//  2. The exact routes in rwRoutes (graphs, stream transactions, database
+//     creation) are tried.
+//  3. On _system nothing else is written (owner approved spec open question
+//     2): a cursor POST gets the read-only keyword scan with a 1 MiB peek,
+//     and everything else goes through the read-only policy.
+//  4. Elsewhere, a cursor POST is allowed by method and path without reading
+//     the body, then the read-only policy, then the AllowedRWAPIPaths
+//     prefixes.
 func AllowReadWrite(r *http.Request, peek BodyPeeker) error {
-	// Cursor POSTs on a non-_system database are allowed by method and path
-	// alone. The body is never read, so a large query cannot be cut by a peek.
-	if r.Method == http.MethodPost && IsCursorPath(r.URL.Path) && cursorDatabase(r.URL.Path) != "" && cursorDatabase(r.URL.Path) != "_system" {
+	p, err := parseAPIPath(r)
+	if err != nil {
+		return err
+	}
+	if err := refuseUserAndAdmin(p); err != nil {
+		return err
+	}
+
+	if rt, ok := matchRWRoute(r.Method, p); ok {
+		if rt.Body == nil {
+			return nil
+		}
+		body, err := peek(createDatabaseBodyLimit)
+		if err != nil {
+			return err
+		}
+		return rt.Body(body)
+	}
+
+	if p.IsSystem() {
+		return allowReadOnlyParsed(r, p, peek, systemCursorPeekLimit)
+	}
+
+	// Cursor POSTs off _system are allowed by method and path alone. The body
+	// is never read, so a large query cannot be cut by a peek.
+	if r.Method == http.MethodPost && p.isCursor() {
 		return nil
 	}
 
-	// First check if the read-only policy allows it
-	if err := AllowReadOnly(r, peek); err == nil {
+	if err := allowReadOnlyParsed(r, p, peek, readOnlyCursorPeekLimit); err == nil {
 		return nil
 	}
 
@@ -64,11 +95,7 @@ func AllowReadWrite(r *http.Request, peek BodyPeeker) error {
 
 	switch r.Method {
 	case http.MethodPost:
-		// POST is allowed on cursor paths (for AQL queries that may write)
-		// and on document/collection/index/import paths
-		if IsCursorPath(path) {
-			return nil
-		}
+		// POST is allowed on document/collection/index/import paths
 		for _, apiPath := range AllowedRWAPIPaths {
 			if HasAPIPathPrefix(path, apiPath) {
 				return nil
@@ -84,15 +111,4 @@ func AllowReadWrite(r *http.Request, peek BodyPeeker) error {
 	}
 
 	return fmt.Errorf("method %s not permitted on %s", r.Method, path)
-}
-
-// cursorDatabase returns the database named by a /_db/{name}/ prefix, or ""
-// when the path has none.
-func cursorDatabase(path string) string {
-	rest, ok := strings.CutPrefix(path, "/_db/")
-	if !ok {
-		return ""
-	}
-	name, _, _ := strings.Cut(rest, "/")
-	return name
 }

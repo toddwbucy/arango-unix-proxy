@@ -55,52 +55,38 @@ func RunReadOnlyProxy() error {
 // AllowReadOnly is an AllowFunc that permits only read operations.
 // It allows GET, HEAD, OPTIONS unconditionally, and POST requests to
 // the cursor API only if they don't contain write-operation keywords.
-// DELETE is allowed on cursor paths to permit cursor cleanup.
+// DELETE is allowed on cursor paths to permit cursor cleanup. A path that
+// fails parseAPIPath is refused, and so is every method on /_api/user and
+// /_admin; otherwise a stray slash or an encoded character could reach the
+// user list past refuseUserAndAdmin.
 func AllowReadOnly(r *http.Request, peek BodyPeeker) error {
+	p, err := parseAPIPath(r)
+	if err != nil {
+		return err
+	}
+	if err := refuseUserAndAdmin(p); err != nil {
+		return err
+	}
+	return allowReadOnlyParsed(r, p, peek, readOnlyCursorPeekLimit)
+}
+
+// allowReadOnlyParsed is the read-only policy on an already parsed path, with
+// the cursor body read up to cursorPeekLimit.
+func allowReadOnlyParsed(r *http.Request, p parsedPath, peek BodyPeeker, cursorPeekLimit int64) error {
 	switch r.Method {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
 		return nil
 	case http.MethodPost:
-		if IsCursorPath(r.URL.Path) {
-			body, err := peek(128 * 1024)
+		if p.isCursor() {
+			body, err := peek(cursorPeekLimit)
 			if err != nil {
 				return err
 			}
-			// Reject ambiguous bodies with more than one top-level "query"
-			// field. Go's encoding/json keeps the last duplicate key, but
-			// ArangoDB may resolve duplicates differently; inspecting one
-			// value while the upstream executes the other would bypass the
-			// keyword scan below. Refuse rather than guess.
-			if count, ok := countTopLevelQueryKeys(body); ok && count > 1 {
-				return fmt.Errorf("ambiguous request: multiple %q fields in cursor body", "query")
-			}
-			var payload struct {
-				Query string `json:"query"`
-			}
-			if err := json.Unmarshal(body, &payload); err == nil && payload.Query != "" {
-				upper := strings.ToUpper(payload.Query)
-				tokens := strings.FieldsFunc(upper, func(r rune) bool {
-					return r < 'A' || r > 'Z'
-				})
-				for _, token := range tokens {
-					if _, forbidden := ForbiddenAQLKeywords[token]; forbidden {
-						return fmt.Errorf("forbidden keyword %q detected in AQL", token)
-					}
-				}
-				return nil
-			}
-			// Fallback: conservative scan of raw body
-			upper := strings.ToUpper(string(body))
-			for keyword := range ForbiddenAQLKeywords {
-				if strings.Contains(upper, keyword) {
-					return fmt.Errorf("forbidden keyword %q detected in request body", keyword)
-				}
-			}
-			return nil
+			return scanReadOnlyCursor(body)
 		}
 	case http.MethodDelete:
 		// DELETE on cursor paths is allowed for cursor cleanup
-		if IsCursorPath(r.URL.Path) {
+		if p.isCursor() {
 			return nil
 		}
 	}

@@ -439,7 +439,9 @@ func TestServeHTTP_LargeCursorBodyArrivesWhole(t *testing.T) {
 	sock, ch := newTestUpstream(t)
 	p := NewUnixReverseProxy(sock, AllowReadWrite)
 
-	// 200 KiB of valid JSON, past the 128 KiB peek AllowReadOnly makes; it arrives whole because rwproxy does not read non-_system cursor bodies at all.
+	// 200 KiB of valid JSON, past the 128 KiB peek AllowReadOnly makes. It
+	// arrives whole because rwproxy does not read non-_system cursor bodies
+	// at all.
 	body := []byte(`{"query":"FOR d IN c RETURN d","bindVars":{"pad":"` +
 		strings.Repeat("x", 200*1024) + `"}}`)
 	req := httptest.NewRequest(http.MethodPost, "/_db/x/_api/cursor", bytes.NewReader(body))
@@ -467,7 +469,9 @@ func TestServeHTTP_UnreadBodyKeepsLength(t *testing.T) {
 	p := NewUnixReverseProxy(sock, AllowReadWrite)
 	payload := `{"_key":"k","v":1}`
 
-	req := httptest.NewRequest(http.MethodPost, "/_api/document/c", strings.NewReader(payload))
+	// The document write goes to a non-_system database: rwproxy refuses
+	// writes on _system, and an unprefixed path addresses _system.
+	req := httptest.NewRequest(http.MethodPost, "/_db/x/_api/document/c", strings.NewReader(payload))
 	req.ContentLength = int64(len(payload))
 	p.ServeHTTP(httptest.NewRecorder(), req)
 	got := recvCaptured(t, ch)
@@ -479,7 +483,7 @@ func TestServeHTTP_UnreadBodyKeepsLength(t *testing.T) {
 	}
 
 	// A body of unknown length must stay chunked.
-	req = httptest.NewRequest(http.MethodPost, "/_api/document/c", strings.NewReader(payload))
+	req = httptest.NewRequest(http.MethodPost, "/_db/x/_api/document/c", strings.NewReader(payload))
 	req.ContentLength = -1
 	req.TransferEncoding = []string{"chunked"}
 	p.ServeHTTP(httptest.NewRecorder(), req)
@@ -490,6 +494,20 @@ func TestServeHTTP_UnreadBodyKeepsLength(t *testing.T) {
 	}
 	if string(got.Body) != payload {
 		t.Errorf("chunked body = %q, want %q", got.Body, payload)
+	}
+
+	// The same write unprefixed addresses _system and is refused unforwarded.
+	req = httptest.NewRequest(http.MethodPost, "/_api/document/c", strings.NewReader(payload))
+	req.ContentLength = int64(len(payload))
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("unprefixed document write: status = %d, want 403", rec.Code)
+	}
+	select {
+	case got := <-ch:
+		t.Errorf("upstream received a refused request: %s %s", got.Method, got.Path)
+	case <-time.After(200 * time.Millisecond):
 	}
 }
 
