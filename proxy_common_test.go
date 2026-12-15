@@ -3,11 +3,14 @@ package proxy
 import (
 	"bytes"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestBuildUpstreamURL(t *testing.T) {
@@ -381,5 +384,133 @@ func TestNewServerWithTimeouts(t *testing.T) {
 	}
 	if server.IdleTimeout != DefaultIdleTimeout {
 		t.Errorf("IdleTimeout = %v, want %v", server.IdleTimeout, DefaultIdleTimeout)
+	}
+}
+
+// capturedRequest is what the fake upstream saw of one request.
+type capturedRequest struct {
+	Method           string
+	Path             string
+	Header           http.Header
+	ContentLength    int64
+	TransferEncoding []string
+	Body             []byte
+}
+
+// newTestUpstream serves on a Unix socket in t.TempDir() and records every
+// request it receives. The channel is buffered so a handler never blocks.
+func newTestUpstream(t *testing.T) (string, <-chan capturedRequest) {
+	t.Helper()
+	sock := filepath.Join(t.TempDir(), "up.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	ch := make(chan capturedRequest, 16)
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		ch <- capturedRequest{
+			Method:           r.Method,
+			Path:             r.URL.Path,
+			Header:           r.Header.Clone(),
+			ContentLength:    r.ContentLength,
+			TransferEncoding: append([]string(nil), r.TransferEncoding...),
+			Body:             body,
+		}
+		w.WriteHeader(http.StatusOK)
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	return sock, ch
+}
+
+func recvCaptured(t *testing.T, ch <-chan capturedRequest) capturedRequest {
+	t.Helper()
+	select {
+	case c := <-ch:
+		return c
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream received nothing")
+		return capturedRequest{}
+	}
+}
+
+func TestServeHTTP_LargeCursorBodyArrivesWhole(t *testing.T) {
+	sock, ch := newTestUpstream(t)
+	p := NewUnixReverseProxy(sock, AllowReadWrite)
+
+	// 200 KiB of valid JSON, past the 128 KiB peek that AllowReadOnly makes.
+	body := []byte(`{"query":"FOR d IN c RETURN d","bindVars":{"pad":"` +
+		strings.Repeat("x", 200*1024) + `"}}`)
+	req := httptest.NewRequest(http.MethodPost, "/_db/x/_api/cursor", bytes.NewReader(body))
+	req.ContentLength = int64(len(body))
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+
+	got := recvCaptured(t, ch)
+	if !bytes.Equal(got.Body, body) {
+		t.Errorf("upstream body cut: got %d bytes, want %d", len(got.Body), len(body))
+	}
+	if got.ContentLength != int64(len(body)) {
+		t.Errorf("upstream ContentLength = %d, want %d", got.ContentLength, len(body))
+	}
+	if len(got.TransferEncoding) != 0 {
+		t.Errorf("upstream saw transfer encoding %v, want none", got.TransferEncoding)
+	}
+}
+
+func TestServeHTTP_UnreadBodyKeepsLength(t *testing.T) {
+	sock, ch := newTestUpstream(t)
+	p := NewUnixReverseProxy(sock, AllowReadWrite)
+	payload := `{"_key":"k","v":1}`
+
+	req := httptest.NewRequest(http.MethodPost, "/_api/document/c", strings.NewReader(payload))
+	req.ContentLength = int64(len(payload))
+	p.ServeHTTP(httptest.NewRecorder(), req)
+	got := recvCaptured(t, ch)
+	if got.ContentLength != int64(len(payload)) {
+		t.Errorf("upstream ContentLength = %d, want %d", got.ContentLength, len(payload))
+	}
+	if string(got.Body) != payload {
+		t.Errorf("upstream body = %q, want %q", got.Body, payload)
+	}
+
+	// A body of unknown length must stay chunked.
+	req = httptest.NewRequest(http.MethodPost, "/_api/document/c", strings.NewReader(payload))
+	req.ContentLength = -1
+	req.TransferEncoding = []string{"chunked"}
+	p.ServeHTTP(httptest.NewRecorder(), req)
+	got = recvCaptured(t, ch)
+	if got.ContentLength != -1 || len(got.TransferEncoding) == 0 || got.TransferEncoding[0] != "chunked" {
+		t.Errorf("chunked request: ContentLength=%d TransferEncoding=%v, want -1 and [chunked]",
+			got.ContentLength, got.TransferEncoding)
+	}
+	if string(got.Body) != payload {
+		t.Errorf("chunked body = %q, want %q", got.Body, payload)
+	}
+}
+
+func TestServeHTTP_FailedBodyReadIs413(t *testing.T) {
+	sock, ch := newTestUpstream(t)
+	// Peeks past the limit, ignores the error, then allows the request.
+	allow := func(r *http.Request, peek BodyPeeker) error {
+		_, _ = peek(10)
+		return nil
+	}
+	p := NewUnixReverseProxy(sock, allow)
+
+	body := strings.Repeat("a", 100)
+	req := httptest.NewRequest(http.MethodPost, "/_api/document/c", strings.NewReader(body))
+	req.ContentLength = int64(len(body))
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("status = %d, want 413", rec.Code)
+	}
+	select {
+	case got := <-ch:
+		t.Errorf("upstream received a request: %+v", got)
+	case <-time.After(200 * time.Millisecond):
 	}
 }
