@@ -271,11 +271,13 @@ func cloneHeader(src http.Header) http.Header {
 }
 
 // buildUpstreamURL returns the upstream URL with the client's own escaping.
-// The allow functions decide on the once-decoded r.URL.Path, and ArangoDB
-// decodes what it receives once, so the two read the same segments only if
-// the path goes upstream as the client escaped it. Writing the decoded path
-// into a string to be parsed again turned %2575ser into %75ser, which
-// ArangoDB then read as "user".
+// The allow functions decide on the once-decoded r.URL.Path. ArangoDB routes
+// the /_db/ root, database name, API root and handler name on the raw path,
+// and decodes the route parameters after them once; parsePath refuses an
+// escape in those structural segments, so the two agree only if the path goes
+// upstream exactly as the client escaped it. Writing the decoded path into a
+// string to be parsed again turned %2575ser into %75ser, which ArangoDB then
+// read as "user".
 func buildUpstreamURL(r *http.Request) *url.URL {
 	return &url.URL{
 		Scheme:   "http",

@@ -12,8 +12,7 @@ import (
 
 // ForbiddenAQLKeywords are AQL keywords that indicate write operations.
 // These are blocked in read-only mode. It is the single source of truth for
-// the blocklist: both the tokenized JSON-path check and the raw-body fallback
-// scan iterate this map.
+// the blocklist that scanReadOnlyCursor checks the query's tokens against.
 var ForbiddenAQLKeywords = map[string]struct{}{
 	"INSERT":   {},
 	"UPDATE":   {},
@@ -107,8 +106,8 @@ func allowReadOnlyParsed(r *http.Request, p parsedPath, peek BodyPeeker, cursorP
 // would feed the scanner one value while a case-sensitive upstream parser
 // executes the other — the same differential a plain duplicate would cause. It
 // walks the token stream so that nested "query" keys (e.g. inside bindVars or
-// options) are not counted. ok is false when body is not a JSON object, in which
-// case the caller's fallback scanning applies.
+// options) are not counted. ok is false when body is not a JSON object;
+// scanReadOnlyCursor has already refused such a body, since it fails closed.
 func countTopLevelQueryKeys(body []byte) (count int, ok bool) {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	tok, err := dec.Token()
@@ -124,8 +123,8 @@ func countTopLevelQueryKeys(body []byte) (count int, ok bool) {
 	for depth > 0 {
 		t, err := dec.Token()
 		if err != nil {
-			// Malformed/truncated JSON: let the caller's parser and fallback
-			// scan decide; don't claim a definitive count.
+			// Malformed/truncated JSON: don't claim a definitive count.
+			// scanReadOnlyCursor refuses such a body before it gets here.
 			return 0, false
 		}
 		if delim, isDelim := t.(json.Delim); isDelim {

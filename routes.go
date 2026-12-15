@@ -72,12 +72,19 @@ func parseAPIPath(r *http.Request) (parsedPath, error) {
 	return parsePath(r.URL)
 }
 
-// parsePath reads u.Path, the path decoded once, as ArangoDB does; the
-// proxy forwards the client's own escaping (buildUpstreamURL), so both read
-// the same segments. It refuses any path whose reading could still differ:
-//   - an encoded / (%2F) or NUL (%00) in any letter case, which would turn one
-//     decoded segment into two, or end a string early. Other escapes, such as
-//     %3A in a document key, are fine (ruling S8);
+// parsePath reads u.Path, the path decoded once. ArangoDB does not read a
+// path that way throughout: it routes the /_db/ root, the database name, the
+// API root and the handler name on the raw path (3.12.14 answers 404 for
+// /%5Fdb/..., /_db/x/%5Fapi/... and /_db/x/_api/%63ursor), and decodes only
+// the route parameters after them, once. The proxy forwards the client's own
+// escaping (buildUpstreamURL), so the two agree only when those structural
+// segments carry no escapes. It refuses any path whose reading could differ:
+//   - an escape (%) in a structural segment: /_db, the database name, the
+//     root (_api, _admin, ...) and, under _api, the handler name (ruling
+//     S10). Escapes from the first route parameter onward, such as %3A in a
+//     document key, are fine (ruling S8);
+//   - an encoded / (%2F) or NUL (%00) anywhere, in any letter case, which
+//     would turn one decoded segment into two, or end a string early;
 //   - an empty segment (// or a trailing /), or a . or .. segment, checked on
 //     the decoded path so %2E%2E is caught too;
 //   - a database name outside letters, digits, _ and -, or a second /_db/
@@ -108,6 +115,9 @@ func parsePath(u *url.URL) (parsedPath, error) {
 			return parsedPath{}, fmt.Errorf("dot segment not permitted in path %s", path)
 		}
 	}
+	if err := refuseStructuralEscapes(u.EscapedPath(), segs); err != nil {
+		return parsedPath{}, err
+	}
 
 	var p parsedPath
 	if segs[0] == "_db" {
@@ -125,6 +135,31 @@ func parsePath(u *url.URL) (parsedPath, error) {
 	}
 	p.Segments = segs
 	return p, nil
+}
+
+// refuseStructuralEscapes refuses an escape in any segment ArangoDB routes on
+// the raw path: /_db and the database name, the root, and under _api the
+// handler name. escaped is the path as it goes upstream; segs is its decoded
+// split, which has the same length because %2F is already refused.
+func refuseStructuralEscapes(escaped string, segs []string) error {
+	esc := strings.Split(strings.TrimPrefix(escaped, "/"), "/")
+	if len(esc) != len(segs) {
+		return fmt.Errorf("path segments could not be read consistently")
+	}
+	root := 0
+	if segs[0] == "_db" {
+		root = 2
+	}
+	structural := root + 1
+	if root < len(segs) && segs[root] == "_api" {
+		structural++ // the handler name: cursor, document, gharial, ...
+	}
+	for i := 0; i < structural && i < len(esc); i++ {
+		if strings.Contains(esc[i], "%") {
+			return fmt.Errorf("escaped character not permitted in path segment %q", esc[i])
+		}
+	}
+	return nil
 }
 
 func validDatabaseName(name string) bool {

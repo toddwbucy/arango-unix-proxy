@@ -604,12 +604,14 @@ func TestServeHTTP_ForwardsEscapedPathExactly(t *testing.T) {
 		target string
 	}{
 		{"ro", AllowReadOnly, http.MethodGet, "/_db/x/_api/document/c/k%2541"},
-		{"ro", AllowReadOnly, http.MethodGet, "/_db/x/_api/%2575ser"},
+		// In a handler position %2575ser is refused (a structural escape,
+		// ruling S10); as a key it must arrive unchanged, not as %75ser.
+		{"ro", AllowReadOnly, http.MethodGet, "/_db/x/_api/document/c/%2575ser"},
 		{"ro", AllowReadOnly, http.MethodGet, "/_db/x/_api/document/c/a%3Ab"},
 		{"ro", AllowReadOnly, http.MethodGet, "/_db/x/_api/document/c/a%3ab?rev=1"},
 		{"ro", AllowReadOnly, http.MethodGet, "/_db/x/_api/document/c/k%25zz"},
 		{"ro", AllowReadOnly, http.MethodGet, "/_db/x/_api/document/c/k%40%2B%2C%3D%3B%24"},
-		{"rw", AllowReadWrite, http.MethodGet, "/_db/x/_api/%2575ser"},
+		{"rw", AllowReadWrite, http.MethodGet, "/_db/x/_api/document/c/%2575ser"},
 		{"rw", AllowReadWrite, http.MethodGet, "/_db/x/_api/document/c/a%3Ab"},
 		{"rw", AllowReadWrite, http.MethodPatch, "/_db/x/_api/document/c/k%2541"},
 		// %252F decodes once to a literal "%2F" inside one segment, so it
@@ -773,4 +775,108 @@ func TestRoutes_CursorScanFailsClosed(t *testing.T) {
 	}
 	t.Run("rwproxy allowed", func(t *testing.T) { assertAllowed(t, AllowReadWrite, allowed) })
 	t.Run("roproxy allowed", func(t *testing.T) { assertAllowed(t, AllowReadOnly, allowed) })
+}
+
+// --- fix round 2: no escapes in structural segments (ruling S10) ---
+
+// ArangoDB routes the /_db/ root, the database name, the API root and the
+// handler name on the raw path, and decodes only route parameters. An escape
+// in one of those segments would make the proxy (which decodes) and ArangoDB
+// (which does not) read different databases or handlers, so it is refused.
+func TestServeHTTP_StructuralEscapesRefused(t *testing.T) {
+	sock, ch := newTestUpstream(t)
+	targets := []string{
+		"/%5Fdb/x/_api/cursor",
+		"/%5fdb/x/_api/cursor",
+		"/%5Fdb/_system/_api/cursor",
+		"/_db/%5Fsystem/_api/cursor",
+		"/_db/%5Fsystem/_api/version",
+		"/_db/%78/_api/cursor",
+		"/_db/x/%5Fapi/cursor",
+		"/_db/x/%5fapi/cursor",
+		"/%5Fapi/cursor",
+		"/_db/x/_api/%63ursor",
+		"/_db/x/_api/%64ocument/c",
+		"/_api/%63ursor",
+		"/_db/x/%5Fadmin/log",
+		"/_db/x/_api/%75ser",
+		"/_db/x/_api/%2575ser",
+	}
+	for _, name := range []string{"ro", "rw"} {
+		allow := AllowFunc(AllowReadOnly)
+		if name == "rw" {
+			allow = AllowReadWrite
+		}
+		p := NewUnixReverseProxy(sock, allow)
+		for _, target := range targets {
+			for _, method := range []string{http.MethodGet, http.MethodPost} {
+				t.Run(name+" "+method+" "+target, func(t *testing.T) {
+					req := withEncoding(method, target, writeQuery, "")
+					rec := httptest.NewRecorder()
+					p.ServeHTTP(rec, req)
+					if rec.Code != http.StatusForbidden {
+						t.Errorf("status = %d, want 403", rec.Code)
+					}
+					assertNothingUpstream(t, ch)
+				})
+			}
+		}
+	}
+}
+
+// Escapes from the first route parameter onward are decoded once by ArangoDB
+// too, so they stay allowed and go upstream unchanged.
+func TestServeHTTP_ParameterEscapesForwarded(t *testing.T) {
+	sock, ch := newTestUpstream(t)
+	cases := []struct {
+		allow  AllowFunc
+		method string
+		target string
+	}{
+		{AllowReadOnly, http.MethodGet, "/_db/x/_api/document/c/a%3Ab"},
+		{AllowReadWrite, http.MethodGet, "/_db/x/_api/document/c/a%3Ab"},
+		{AllowReadOnly, http.MethodGet, "/_db/x/_api/document/%63/k"},
+		{AllowReadWrite, http.MethodPost, "/_db/x/_api/document/%63"},
+		{AllowReadWrite, http.MethodDelete, "/_db/x/_api/gharial/g%41"},
+		{AllowReadOnly, http.MethodDelete, "/_db/x/_api/cursor/%31%32"},
+	}
+	for _, c := range cases {
+		t.Run(c.method+" "+c.target, func(t *testing.T) {
+			p := NewUnixReverseProxy(sock, c.allow)
+			rec := httptest.NewRecorder()
+			p.ServeHTTP(rec, httptest.NewRequest(c.method, c.target, nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d (%s), want 200", rec.Code, strings.TrimSpace(rec.Body.String()))
+			}
+			if got := recvCaptured(t, ch); got.RequestURI != c.target {
+				t.Errorf("upstream request target = %q, want %q", got.RequestURI, c.target)
+			}
+		})
+	}
+}
+
+func TestParsePath_StructuralEscapes(t *testing.T) {
+	for _, path := range []string{
+		"/%5Fdb/x/_api/cursor",
+		"/_db/%5Fsystem/_api/version",
+		"/_db/x/%5Fapi/cursor",
+		"/_db/x/_api/%63ursor",
+		"/%5Fapi/version",
+		"/_api/%76ersion",
+		"/%66oxx/route",
+	} {
+		if p, err := parseAPIPath(httptest.NewRequest(http.MethodGet, path, nil)); err == nil {
+			t.Errorf("parseAPIPath(%q) = %+v, want an error", path, p)
+		}
+	}
+	for _, path := range []string{
+		"/_db/x/_api/document/c/a%3Ab",
+		"/_api/document/%63/k",
+		"/_db/x/_admin",
+		"/_db/x/mount/%41",
+	} {
+		if _, err := parseAPIPath(httptest.NewRequest(http.MethodGet, path, nil)); err != nil {
+			t.Errorf("parseAPIPath(%q): %v", path, err)
+		}
+	}
 }
