@@ -705,3 +705,32 @@ func TestServeHTTP_UpstreamMarkerNotRelayed(t *testing.T) {
 		}
 	}
 }
+
+func TestServeHTTP_MarkerOnlyWhenDialFailed(t *testing.T) {
+	// Accepts, reads the request, then closes without answering.
+	sock := filepath.Join(t.TempDir(), "cut.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			buf := make([]byte, 4096)
+			_, _ = c.Read(buf)
+			_ = c.Close()
+		}
+	}()
+	rec := httptest.NewRecorder()
+	NewUnixReverseProxy(sock, AllowReadOnly).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/_api/version", nil))
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", rec.Code)
+	}
+	if got := rec.Header().Get("X-Arango-Proxy"); got != "" {
+		t.Errorf("marker = %q after a post-dial failure, want none", got)
+	}
+}

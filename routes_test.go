@@ -880,3 +880,94 @@ func TestParsePath_StructuralEscapes(t *testing.T) {
 		}
 	}
 }
+
+func bothProxies() map[string]AllowFunc {
+	return map[string]AllowFunc{"roproxy": AllowReadOnly, "rwproxy": AllowReadWrite}
+}
+
+// Ruling S15: replication, WAL, dump, tasks, aqlfunction, foxx and job are
+// refused for every method, under any prefix or none, on both proxies.
+func TestRoutes_ReplicationAndFriendsRefused(t *testing.T) {
+	roots := []string{"replication", "wal", "dump", "tasks", "aqlfunction", "foxx", "job"}
+	suffixes := []string{"", "/tail", "/inventory", "/x/y"}
+	prefixes := []string{"", "/_db/x", "/_db/_system"}
+	methods := []string{http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodPost,
+		http.MethodPut, http.MethodDelete}
+	for name, allow := range bothProxies() {
+		for _, root := range roots {
+			for _, suf := range suffixes {
+				for _, pre := range prefixes {
+					for _, m := range methods {
+						path := pre + "/_api/" + root + suf
+						req := httptest.NewRequest(m, path, nil)
+						if err := allow(req, limitPeeker("")); err == nil {
+							t.Errorf("%s: %s %s should be refused", name, m, path)
+						}
+					}
+				}
+			}
+		}
+	}
+	// A neighbour with a similar name is not caught.
+	req := httptest.NewRequest(http.MethodGet, "/_db/x/_api/wallet", nil)
+	if err := AllowReadOnly(req, limitPeeker("")); err != nil {
+		t.Errorf("GET /_api/wallet refused: %v", err)
+	}
+}
+
+// Ruling S16.
+func TestRoutes_MethodOverrideHeadersRefused(t *testing.T) {
+	for name, allow := range bothProxies() {
+		for _, h := range []string{"X-HTTP-Method-Override", "X-HTTP-Method", "X-Method-Override", "x-method-override"} {
+			req := httptest.NewRequest(http.MethodGet, "/_db/x/_api/collection/c", nil)
+			req.Header[h] = []string{"DELETE"}
+			if err := allow(req, limitPeeker("")); err == nil {
+				t.Errorf("%s: header %s should be refused", name, h)
+			}
+		}
+	}
+}
+
+// Content-Type of an inspected body must be JSON when present (S17/M4).
+func TestRoutes_InspectedBodyContentType(t *testing.T) {
+	cursor := `{"query":"RETURN 1"}`
+	cases := []struct {
+		name  string
+		allow AllowFunc
+		path  string
+		body  string
+	}{
+		{"ro cursor", AllowReadOnly, "/_db/x/_api/cursor", cursor},
+		{"rw _system cursor", AllowReadWrite, "/_db/_system/_api/cursor", cursor},
+		{"rw create database", AllowReadWrite, "/_api/database", `{"name":"d1"}`},
+	}
+	for _, c := range cases {
+		for ct, ok := range map[string]bool{
+			"":                                true,
+			"application/json":                true,
+			"application/json; charset=utf-8": true,
+			"Application/JSON":                true,
+			"application/x-velocypack":        false,
+			"text/plain":                      false,
+			"application/jsonx":               false,
+		} {
+			req := httptest.NewRequest(http.MethodPost, c.path, nil)
+			if ct != "" {
+				req.Header.Set("Content-Type", ct)
+			}
+			err := c.allow(req, limitPeeker(c.body))
+			if ok && err != nil {
+				t.Errorf("%s with %q refused: %v", c.name, ct, err)
+			}
+			if !ok && err == nil {
+				t.Errorf("%s with %q should be refused", c.name, ct)
+			}
+		}
+	}
+	// Not inspected, so not checked: a rw cursor POST off _system.
+	req := httptest.NewRequest(http.MethodPost, "/_db/x/_api/cursor", nil)
+	req.Header.Set("Content-Type", "application/x-velocypack")
+	if err := AllowReadWrite(req, noReadPeeker(t)); err != nil {
+		t.Errorf("uninspected cursor refused: %v", err)
+	}
+}

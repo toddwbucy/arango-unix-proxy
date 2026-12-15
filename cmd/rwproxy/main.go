@@ -1,7 +1,10 @@
 // Command rwproxy runs the read-write ArangoDB Unix socket proxy.
 //
 // The proxy listens on a Unix socket and forwards requests to ArangoDB,
-// allowing document CRUD operations, imports, and collection/index management.
+// allowing document CRUD operations, imports, and collection/index management,
+// plus exact routes for graph create/delete, stream transactions and database
+// creation. On _system the only write is database creation. Replication, WAL,
+// tasks, users and /_admin are refused on both proxies.
 //
 // Environment variables:
 //   - LISTEN_SOCKET: Path for the proxy socket (default: /run/arango-proxy/readwrite.sock; the example unit sets /run/arango-rwproxy/readwrite.sock)

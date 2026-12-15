@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"mime"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -186,16 +188,23 @@ func allDigits(s string) bool {
 	return true
 }
 
-// refuseUserAndAdmin refuses every method on /_api/user and /_admin, GET
-// included (owner approved spec open question 4). They expose users, grants,
-// logs and server statistics, and with the hades user's rw grant on _system
-// their writes would manage users. No proxy client needs them.
+// refusedAPIRoots are the /_api/ roots refused for every method, with /_admin
+// and /_api/user: replication and wal expose every database (the global WAL
+// tail answers 200 for a user with rw on _system, checked live on 3.12.14;
+// ruling S15), dump copies data, and tasks, aqlfunction, foxx and job run or
+// register server-side code. No proxy client uses them.
+var refusedAPIRoots = []string{"user", "replication", "wal", "dump", "tasks", "aqlfunction", "foxx", "job"}
+
+// refuseUserAndAdmin refuses every method on /_admin and on the roots in
+// refusedAPIRoots, GET included (owner approved spec open question 4). /_admin
+// and /_api/user expose users, grants, logs and server statistics, and with
+// the hades user's rw grant on _system their writes would manage users.
 func refuseUserAndAdmin(p parsedPath) error {
 	if len(p.Segments) > 0 && p.Segments[0] == "_admin" {
 		return fmt.Errorf("/_admin is not permitted through this proxy")
 	}
-	if s, ok := p.apiSegments(); ok && len(s) > 0 && s[0] == "user" {
-		return fmt.Errorf("/_api/user is not permitted through this proxy")
+	if s, ok := p.apiSegments(); ok && len(s) > 0 && slices.Contains(refusedAPIRoots, s[0]) {
+		return fmt.Errorf("/_api/%s is not permitted through this proxy", s[0])
 	}
 	return nil
 }
@@ -361,6 +370,34 @@ func scanReadOnlyCursor(body []byte) error {
 	for _, token := range tokens {
 		if _, forbidden := ForbiddenAQLKeywords[token]; forbidden {
 			return fmt.Errorf("forbidden keyword %q detected in AQL", token)
+		}
+	}
+	return nil
+}
+
+// refuseMethodOverride refuses a request carrying a method-override header.
+// ArangoDB honours them when --http.allow-method-override is on, so a GET
+// could otherwise arrive upstream as a DELETE (ruling S16). Header names are
+// case-insensitive; a map key set directly is folded here too.
+func refuseMethodOverride(r *http.Request) error {
+	for name := range r.Header {
+		switch strings.ToLower(name) {
+		case "x-http-method-override", "x-http-method", "x-method-override":
+			return fmt.Errorf("method override header %s not permitted through this proxy", name)
+		}
+	}
+	return nil
+}
+
+// refuseNonJSONBody refuses a request whose Content-Type is present and not
+// application/json, for bodies the proxy inspects: the scan reads JSON, so a
+// velocypack body would be read by ArangoDB differently from how it was
+// scanned. A missing header is allowed (S17/M4).
+func refuseNonJSONBody(r *http.Request) error {
+	for _, v := range r.Header.Values("Content-Type") {
+		mt, _, err := mime.ParseMediaType(v)
+		if err != nil || mt != "application/json" {
+			return fmt.Errorf("Content-Type %q not permitted for this request", v)
 		}
 	}
 	return nil

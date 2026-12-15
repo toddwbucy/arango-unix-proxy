@@ -7,7 +7,7 @@ Unix socket reverse proxy for ArangoDB with configurable access control policies
 This project provides two proxy binaries that sit between clients and ArangoDB, enforcing access control through Unix socket permissions and request filtering:
 
 - **roproxy** (Read-Only Proxy): Allows only read operations
-- **rwproxy** (Read-Write Proxy): Allows read operations plus document CRUD, imports, and collection/index management
+- **rwproxy** (Read-Write Proxy): Allows read operations plus document CRUD, imports, collection/index management, and a short list of exact routes (graph create/delete, stream transactions, database creation on `_system`); see the Security Model
 
 ## Why Unix Sockets?
 
@@ -93,13 +93,27 @@ Checked before any route is tried:
   Database names contain only letters, digits, `_` and `-`.
 - **`/_api/user` and `/_admin`**: every method, GET included, including the
   web UI at `/_admin/aardvark`. Operators use the server socket for that.
+- **Replication and friends**: every method on `/_api/replication`,
+  `/_api/wal`, `/_api/dump`, `/_api/tasks`, `/_api/aqlfunction`,
+  `/_api/foxx` and `/_api/job`, under any database prefix or none. The global
+  WAL tail (`/_api/wal/tail?global=true`) and replication state answered 200
+  for a user with rw on `_system` on ArangoDB 3.12.14 and expose every
+  database.
+- **Method override**: any request carrying `X-HTTP-Method-Override`,
+  `X-HTTP-Method` or `X-Method-Override` (ArangoDB can honour them, turning a
+  GET into a DELETE).
+- **Content-Type**: for bodies the proxy inspects (cursor POSTs on roproxy and
+  on rwproxy `_system`, database creation), a present `Content-Type` other
+  than `application/json` is refused (parameters such as charset are fine).
 - **Failed or oversized body reads**: answered 413 (no `X-Arango-Proxy`
   header; the spec limits the marker to 403 and 502) and nothing is forwarded.
   An unread body goes upstream with the client's own `Content-Length`.
 
 Refusals answer 403 with the header `X-Arango-Proxy: refused` and the same
 body text as before. An unreachable ArangoDB answers 502 with
-`X-Arango-Proxy: upstream-unavailable`. A 403 without the header is
+`X-Arango-Proxy: upstream-unavailable`, set only when the connection to the
+upstream socket failed; a timeout or a reset after the request was sent is a
+502 without the marker, because the request may have run. A 403 without the header is
 ArangoDB's own (a missing grant). The proxy deletes the header from
 upstream responses, so only it can set it.
 

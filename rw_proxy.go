@@ -61,6 +61,9 @@ func RunReadWriteProxy() error {
 //     the body, then the read-only policy, then the AllowedRWAPIPaths
 //     prefixes.
 func AllowReadWrite(r *http.Request, peek BodyPeeker) error {
+	if err := refuseMethodOverride(r); err != nil {
+		return err
+	}
 	if err := refuseContentEncoding(r); err != nil {
 		return err
 	}
@@ -75,6 +78,9 @@ func AllowReadWrite(r *http.Request, peek BodyPeeker) error {
 	if rt, ok := matchRWRoute(r.Method, p); ok {
 		if rt.Body == nil {
 			return nil
+		}
+		if err := refuseNonJSONBody(r); err != nil {
+			return err
 		}
 		body, err := peek(createDatabaseBodyLimit)
 		if err != nil {

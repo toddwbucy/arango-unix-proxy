@@ -5,6 +5,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -222,7 +223,12 @@ func (p *UnixReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := p.client.Do(upstreamReq)
 	if err != nil {
-		w.Header().Set("X-Arango-Proxy", "upstream-unavailable")
+		// The marker means "try again later", which is only safe to say when
+		// nothing was sent: a refused or missing socket. A timeout or a reset
+		// after the request went out may have been executed (S17/M2).
+		if dialFailed(err) {
+			w.Header().Set("X-Arango-Proxy", "upstream-unavailable")
+		}
 		http.Error(w, fmt.Sprintf("upstream error: %v", err), http.StatusBadGateway)
 		return
 	}
@@ -236,6 +242,13 @@ func (p *UnixReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if _, err := io.Copy(w, resp.Body); err != nil {
 		log.Printf("warning: failed to copy upstream response: %v", err)
 	}
+}
+
+// dialFailed reports whether err is a failure to connect to the upstream
+// socket, before any request bytes were written.
+func dialFailed(err error) bool {
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial"
 }
 
 func copyHeaders(dst, src http.Header) {
@@ -328,9 +341,8 @@ func ApplySocketSettings(path string, defaultMode os.FileMode) error {
 		}
 		mode = os.FileMode(m)
 	}
-	if err := os.Chmod(path, mode); err != nil {
-		return fmt.Errorf("failed to chmod %s to %04o: %w", path, mode, err)
-	}
+	// Group first, then mode: the final mode is applied last, so the socket
+	// is never group-open under a group it was not meant to have.
 	if name := os.Getenv("LISTEN_SOCKET_GROUP"); name != "" {
 		grp, err := user.LookupGroup(name)
 		if err != nil {
@@ -343,6 +355,9 @@ func ApplySocketSettings(path string, defaultMode os.FileMode) error {
 		if err := os.Chown(path, -1, gid); err != nil {
 			return fmt.Errorf("failed to change group of %s to %q (the proxy user must be a member): %w", path, name, err)
 		}
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		return fmt.Errorf("failed to chmod %s to %04o: %w", path, mode, err)
 	}
 	return nil
 }

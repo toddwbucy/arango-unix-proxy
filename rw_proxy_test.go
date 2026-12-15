@@ -202,6 +202,10 @@ func TestAllowReadWrite_AdminEndpoints(t *testing.T) {
 		"/_admin/server/availability",
 		"/_admin/shutdown",
 		"/_api/user",
+		// Flipped from readable to refused (ruling S15): the global WAL tail
+		// and replication state expose every database.
+		"/_api/replication",
+		"/_api/tasks",
 	}
 	// The rest are readable on _system, and every write is refused.
 	// POST /_api/database is the one write rwproxy allows on _system, but only
@@ -209,8 +213,6 @@ func TestAllowReadWrite_AdminEndpoints(t *testing.T) {
 	// body, which the body check refuses, so it stays refused here.
 	readableOnly := []string{
 		"/_api/database",
-		"/_api/replication",
-		"/_api/tasks",
 	}
 
 	methods := []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete}

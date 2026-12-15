@@ -1,6 +1,6 @@
 [Unit]
 Description=ArangoDB Read-Write Unix Socket Proxy
-Documentation=https://github.com/r3d91ll/arango-unix-proxy
+Documentation=https://github.com/toddwbucy/arango-unix-proxy
 After=arangodb3.service
 Wants=arangodb3.service
 
