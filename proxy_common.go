@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -48,10 +49,6 @@ const (
 	// DefaultIdleTimeout is the maximum amount of time to wait for the next request.
 	DefaultIdleTimeout = 120 * time.Second
 )
-
-// cursorPathRegexp matches ArangoDB cursor API paths.
-// Database names are restricted to alphanumeric characters, underscores, and hyphens.
-var cursorPathRegexp = regexp.MustCompile(`^(/_db/[a-zA-Z0-9_-]+)?/_api/cursor(?:/[0-9]+)?$`)
 
 var hopByHopHeaders = []string{
 	"Connection",
@@ -199,12 +196,14 @@ func (p *UnixReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		upstreamBody = r.Body
 	}
 
-	upstreamURL := buildUpstreamURL(r)
-	upstreamReq, err := http.NewRequestWithContext(r.Context(), r.Method, upstreamURL, upstreamBody)
+	upstreamReq, err := http.NewRequestWithContext(r.Context(), r.Method, "http://arangodb/", upstreamBody)
 	if err != nil {
 		http.Error(w, "failed to build upstream request", http.StatusInternalServerError)
 		return
 	}
+	// Set the URL as a struct rather than a string: parsing a string built
+	// from the decoded path would decode it a second time.
+	upstreamReq.URL = buildUpstreamURL(r)
 
 	copyHeaders(upstreamReq.Header, r.Header)
 	if bodyConsumed {
@@ -271,15 +270,20 @@ func cloneHeader(src http.Header) http.Header {
 	return cloned
 }
 
-func buildUpstreamURL(r *http.Request) string {
-	var builder strings.Builder
-	builder.WriteString("http://arangodb")
-	builder.WriteString(r.URL.Path)
-	if raw := r.URL.RawQuery; raw != "" {
-		builder.WriteByte('?')
-		builder.WriteString(raw)
+// buildUpstreamURL returns the upstream URL with the client's own escaping.
+// The allow functions decide on the once-decoded r.URL.Path, and ArangoDB
+// decodes what it receives once, so the two read the same segments only if
+// the path goes upstream as the client escaped it. Writing the decoded path
+// into a string to be parsed again turned %2575ser into %75ser, which
+// ArangoDB then read as "user".
+func buildUpstreamURL(r *http.Request) *url.URL {
+	return &url.URL{
+		Scheme:   "http",
+		Host:     "arangodb",
+		Path:     r.URL.Path,
+		RawPath:  r.URL.RawPath,
+		RawQuery: r.URL.RawQuery,
 	}
-	return builder.String()
 }
 
 // RemoveIfExists removes a file if it exists, fatally logging on other errors.
@@ -325,9 +329,12 @@ func LogRequests(handler http.Handler) http.Handler {
 	})
 }
 
-// IsCursorPath returns true if the path matches the ArangoDB cursor API pattern.
+// IsCursorPath reports whether the decoded path is an ArangoDB cursor API
+// path: /_api/cursor or /_api/cursor/{digits}, with an optional /_db/{name}
+// prefix. It goes through parsePath, the one parser the allow functions use.
 func IsCursorPath(path string) bool {
-	return cursorPathRegexp.MatchString(path)
+	p, err := parsePath(&url.URL{Path: path})
+	return err == nil && p.isCursor()
 }
 
 // NewServerWithTimeouts creates an HTTP server with sensible timeout defaults.

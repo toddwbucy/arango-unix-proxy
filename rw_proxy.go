@@ -47,8 +47,8 @@ func RunReadWriteProxy() error {
 // AllowReadWrite is an AllowFunc that permits read and write operations.
 //
 // The order matters:
-//  1. A path that fails parseAPIPath is refused, and so is every method on
-//     /_api/user and /_admin.
+//  1. A Content-Encoding other than identity is refused, then a path that
+//     fails parseAPIPath, then every method on /_api/user and /_admin.
 //  2. The exact routes in rwRoutes (graphs, stream transactions, database
 //     creation) are tried.
 //  3. On _system nothing else is written (owner approved spec open question
@@ -58,6 +58,9 @@ func RunReadWriteProxy() error {
 //     the body, then the read-only policy, then the AllowedRWAPIPaths
 //     prefixes.
 func AllowReadWrite(r *http.Request, peek BodyPeeker) error {
+	if err := refuseContentEncoding(r); err != nil {
+		return err
+	}
 	p, err := parseAPIPath(r)
 	if err != nil {
 		return err

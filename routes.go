@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -48,8 +50,7 @@ func (p parsedPath) apiSegments() ([]string, bool) {
 	return p.Segments[1:], true
 }
 
-// isCursor matches /_api/cursor and /_api/cursor/{digits}, the same paths as
-// cursorPathRegexp.
+// isCursor matches /_api/cursor and /_api/cursor/{digits}.
 func (p parsedPath) isCursor() bool {
 	s, ok := p.apiSegments()
 	if !ok || len(s) == 0 || s[0] != "cursor" {
@@ -58,17 +59,43 @@ func (p parsedPath) isCursor() bool {
 	return len(s) == 1 || (len(s) == 2 && allDigits(s[1]))
 }
 
-// parseAPIPath splits r.URL.Path into an optional database and its segments,
-// refusing any path whose reading could differ between the proxy and
-// ArangoDB: an encoded character (RawPath set, e.g. %2F), an empty segment
-// (// or a trailing /), a . or .. segment, or a database name outside
-// letters, digits, _ and -. Routes are matched by exact segments, so these
-// must be refused before any route is tried rather than normalised.
+// isCursorContinuation matches /_api/cursor/{digits}, which reads the next
+// batch of an existing cursor and runs no query.
+func (p parsedPath) isCursorContinuation() bool {
+	s, ok := p.apiSegments()
+	return ok && len(s) == 2 && s[0] == "cursor" && allDigits(s[1])
+}
+
+// parseAPIPath splits the request path into an optional database and its
+// segments. See parsePath.
 func parseAPIPath(r *http.Request) (parsedPath, error) {
-	if r.URL.RawPath != "" {
-		return parsedPath{}, fmt.Errorf("encoded characters are not permitted in path %s", r.URL.RawPath)
+	return parsePath(r.URL)
+}
+
+// parsePath reads u.Path, the path decoded once, as ArangoDB does; the
+// proxy forwards the client's own escaping (buildUpstreamURL), so both read
+// the same segments. It refuses any path whose reading could still differ:
+//   - an encoded / (%2F) or NUL (%00) in any letter case, which would turn one
+//     decoded segment into two, or end a string early. Other escapes, such as
+//     %3A in a document key, are fine (ruling S8);
+//   - an empty segment (// or a trailing /), or a . or .. segment, checked on
+//     the decoded path so %2E%2E is caught too;
+//   - a database name outside letters, digits, _ and -, or a second /_db/
+//     root inside the first.
+//
+// Routes are matched by exact segments, so these are refused before any
+// route is tried rather than normalised.
+func parsePath(u *url.URL) (parsedPath, error) {
+	for _, escaped := range []string{u.RawPath, u.EscapedPath()} {
+		upper := strings.ToUpper(escaped)
+		if strings.Contains(upper, "%2F") || strings.Contains(upper, "%00") {
+			return parsedPath{}, fmt.Errorf("encoded / or NUL not permitted in path %s", escaped)
+		}
 	}
-	path := r.URL.Path
+	path := u.Path
+	if strings.ContainsRune(path, 0) {
+		return parsedPath{}, fmt.Errorf("NUL not permitted in path")
+	}
 	if !strings.HasPrefix(path, "/") {
 		return parsedPath{}, fmt.Errorf("path %q is not absolute", path)
 	}
@@ -92,6 +119,9 @@ func parseAPIPath(r *http.Request) (parsedPath, error) {
 		}
 		p.DB, p.HasDB = segs[1], true
 		segs = segs[2:]
+		if len(segs) > 0 && segs[0] == "_db" {
+			return parsedPath{}, fmt.Errorf("nested database prefix not permitted in path %s", path)
+		}
 	}
 	p.Segments = segs
 	return p, nil
@@ -245,10 +275,36 @@ func checkCreateDatabaseBody(body []byte) error {
 	return nil
 }
 
+// refuseContentEncoding refuses a request whose Content-Encoding is anything
+// but identity. ArangoDB decompresses request bodies, so a compressed cursor
+// body would be scanned as opaque bytes while ArangoDB ran the query inside
+// it. It runs before any body is read, on both proxies.
+func refuseContentEncoding(r *http.Request) error {
+	for _, value := range r.Header.Values("Content-Encoding") {
+		for _, token := range strings.Split(value, ",") {
+			if !strings.EqualFold(strings.TrimSpace(token), "identity") {
+				return fmt.Errorf("Content-Encoding %q not permitted through this proxy", value)
+			}
+		}
+	}
+	return nil
+}
+
 // scanReadOnlyCursor refuses a cursor body whose query contains a write
 // keyword, or that is ambiguous about which query it carries. It is the one
 // scanner for roproxy's cursor POSTs and rwproxy's cursor POSTs on _system.
+//
+// It fails closed: a body that is not one valid UTF-8 JSON object is refused,
+// not scanned as raw bytes, because ArangoDB may read such a body differently
+// from the proxy. An object with no "query" (such as the {} HADES sends to
+// read the next batch) runs nothing and passes.
 func scanReadOnlyCursor(body []byte) error {
+	if !utf8.Valid(body) || !json.Valid(body) {
+		return fmt.Errorf("cursor body is not valid JSON")
+	}
+	if trimmed := bytes.TrimSpace(body); len(trimmed) == 0 || trimmed[0] != '{' {
+		return fmt.Errorf("cursor body must be a JSON object")
+	}
 	// Reject ambiguous bodies with more than one top-level "query"
 	// field. Go's encoding/json keeps the last duplicate key, but
 	// ArangoDB may resolve duplicates differently; inspecting one
@@ -260,23 +316,16 @@ func scanReadOnlyCursor(body []byte) error {
 	var payload struct {
 		Query string `json:"query"`
 	}
-	if err := json.Unmarshal(body, &payload); err == nil && payload.Query != "" {
-		upper := strings.ToUpper(payload.Query)
-		tokens := strings.FieldsFunc(upper, func(r rune) bool {
-			return r < 'A' || r > 'Z'
-		})
-		for _, token := range tokens {
-			if _, forbidden := ForbiddenAQLKeywords[token]; forbidden {
-				return fmt.Errorf("forbidden keyword %q detected in AQL", token)
-			}
-		}
-		return nil
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return fmt.Errorf("cursor body could not be read: %v", err)
 	}
-	// Fallback: conservative scan of raw body
-	upper := strings.ToUpper(string(body))
-	for keyword := range ForbiddenAQLKeywords {
-		if strings.Contains(upper, keyword) {
-			return fmt.Errorf("forbidden keyword %q detected in request body", keyword)
+	upper := strings.ToUpper(payload.Query)
+	tokens := strings.FieldsFunc(upper, func(r rune) bool {
+		return r < 'A' || r > 'Z'
+	})
+	for _, token := range tokens {
+		if _, forbidden := ForbiddenAQLKeywords[token]; forbidden {
+			return fmt.Errorf("forbidden keyword %q detected in AQL", token)
 		}
 	}
 	return nil

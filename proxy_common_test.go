@@ -44,13 +44,30 @@ func TestBuildUpstreamURL(t *testing.T) {
 			query:    "waitForSync=true&returnNew=true",
 			expected: "http://arangodb/_api/cursor/12345?waitForSync=true&returnNew=true",
 		},
+		// The client's escaping is kept: decoding and re-parsing would turn
+		// %25XX into %XX, a second decode ArangoDB then performs.
+		{
+			name:     "escaped percent kept",
+			path:     "/_db/x/_api/document/c/k%2541",
+			expected: "http://arangodb/_db/x/_api/document/c/k%2541",
+		},
+		{
+			name:     "escaped colon kept",
+			path:     "/_db/x/_api/document/c/a%3Ab",
+			expected: "http://arangodb/_db/x/_api/document/c/a%3Ab",
+		},
+		{
+			name:     "lowercase escape kept",
+			path:     "/_db/x/_api/document/c/a%3ab",
+			expected: "http://arangodb/_db/x/_api/document/c/a%3ab",
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "http://localhost"+tt.path, nil)
 			req.URL.RawQuery = tt.query
-			result := buildUpstreamURL(req)
+			result := buildUpstreamURL(req).String()
 			if result != tt.expected {
 				t.Errorf("buildUpstreamURL() = %q, want %q", result, tt.expected)
 			}
@@ -391,6 +408,7 @@ func TestNewServerWithTimeouts(t *testing.T) {
 type capturedRequest struct {
 	Method           string
 	Path             string
+	RequestURI       string // the raw request target, as sent on the wire
 	Header           http.Header
 	ContentLength    int64
 	TransferEncoding []string
@@ -412,6 +430,7 @@ func newTestUpstream(t *testing.T) (string, <-chan capturedRequest) {
 		ch <- capturedRequest{
 			Method:           r.Method,
 			Path:             r.URL.Path,
+			RequestURI:       r.RequestURI,
 			Header:           r.Header.Clone(),
 			ContentLength:    r.ContentLength,
 			TransferEncoding: append([]string(nil), r.TransferEncoding...),

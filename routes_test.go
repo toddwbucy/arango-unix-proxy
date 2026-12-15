@@ -2,13 +2,13 @@ package proxy
 
 import (
 	"bytes"
+	"compress/gzip"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
-	"time"
 )
 
 // Tests for the spec 4.1 table (docs/specs/proxy-only-arango.md in HADES).
@@ -351,12 +351,15 @@ func TestRoutes_SystemCursorBound(t *testing.T) {
 	}
 }
 
+// assertNothingUpstream needs no wait: ServeHTTP returns only after the
+// upstream has answered, and the test upstream records a request before
+// answering, so anything forwarded is already on ch.
 func assertNothingUpstream(t *testing.T, ch <-chan capturedRequest) {
 	t.Helper()
 	select {
 	case got := <-ch:
-		t.Errorf("upstream received a request: %s %s (%d bytes)", got.Method, got.Path, len(got.Body))
-	case <-time.After(200 * time.Millisecond):
+		t.Errorf("upstream received a request: %s %s (%d bytes)", got.Method, got.RequestURI, len(got.Body))
+	default:
 	}
 }
 
@@ -458,6 +461,9 @@ func TestParseAPIPath(t *testing.T) {
 		{"/_db/_system/_api/database", "_system", true, []string{"_api", "database"}, true},
 		{"/_db/my-db_2/_admin/log", "my-db_2", true, []string{"_admin", "log"}, false},
 		{"/_db/x", "x", true, []string{}, false},
+		// An escaped key character is fine; segments are the decoded path.
+		{"/_db/x/_api/document/c/a%3Ab", "x", true, []string{"_api", "document", "c", "a:b"}, false},
+		{"/_db/x/_api/document/c/k%2541", "x", true, []string{"_api", "document", "c", "k%41"}, false},
 	}
 	for _, c := range good {
 		t.Run(c.path, func(t *testing.T) {
@@ -482,7 +488,9 @@ func TestParseAPIPath(t *testing.T) {
 		"/_api/../_api/gharial",
 		"/_api/transaction/begin/",
 		"/_api/transaction%2Fbegin",
-		"/_api/document/c/a%3Ab",
+		"/_api/transaction%2fbegin",
+		"/_api/document/c/k%00",
+		"/_db/x/_db/y/_api/gharial",
 		"/_db/a.b/_api/gharial",
 		"/_db//_api/gharial",
 		"/_db/",
@@ -580,4 +588,189 @@ func TestRWRoutes_ExactSet(t *testing.T) {
 	if system != 1 {
 		t.Errorf("%d SystemOnly routes, want 1 (database creation)", system)
 	}
+}
+
+// --- fix round 1: escaped paths, content encoding, fail-closed scan ---
+
+// Each path must reach the upstream byte for byte as the client sent it. The
+// proxy decides on the once-decoded path and ArangoDB decodes once, so the
+// two read the same segments only if the proxy forwards the client's escaping.
+func TestServeHTTP_ForwardsEscapedPathExactly(t *testing.T) {
+	sock, ch := newTestUpstream(t)
+	cases := []struct {
+		name   string
+		allow  AllowFunc
+		method string
+		target string
+	}{
+		{"ro", AllowReadOnly, http.MethodGet, "/_db/x/_api/document/c/k%2541"},
+		{"ro", AllowReadOnly, http.MethodGet, "/_db/x/_api/%2575ser"},
+		{"ro", AllowReadOnly, http.MethodGet, "/_db/x/_api/document/c/a%3Ab"},
+		{"ro", AllowReadOnly, http.MethodGet, "/_db/x/_api/document/c/a%3ab?rev=1"},
+		{"ro", AllowReadOnly, http.MethodGet, "/_db/x/_api/document/c/k%25zz"},
+		{"ro", AllowReadOnly, http.MethodGet, "/_db/x/_api/document/c/k%40%2B%2C%3D%3B%24"},
+		{"rw", AllowReadWrite, http.MethodGet, "/_db/x/_api/%2575ser"},
+		{"rw", AllowReadWrite, http.MethodGet, "/_db/x/_api/document/c/a%3Ab"},
+		{"rw", AllowReadWrite, http.MethodPatch, "/_db/x/_api/document/c/k%2541"},
+		// %252F decodes once to a literal "%2F" inside one segment, so it
+		// matches the graph-delete route as a graph named with that text and
+		// is forwarded unchanged; ArangoDB decodes it to the same literal.
+		{"rw", AllowReadWrite, http.MethodDelete, "/_db/x/_api/gharial/g%252F..%252F..%252Fuser%252Fhades"},
+	}
+	for _, c := range cases {
+		t.Run(c.name+" "+c.method+" "+c.target, func(t *testing.T) {
+			p := NewUnixReverseProxy(sock, c.allow)
+			req := httptest.NewRequest(c.method, c.target, nil)
+			rec := httptest.NewRecorder()
+			p.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d (%s), want 200", rec.Code, strings.TrimSpace(rec.Body.String()))
+			}
+			if got := recvCaptured(t, ch); got.RequestURI != c.target {
+				t.Errorf("upstream request target = %q, want %q", got.RequestURI, c.target)
+			}
+		})
+	}
+}
+
+// An encoded slash or NUL could make a segment the proxy reads as one into two
+// for ArangoDB, or end a string early; both are refused in any letter case.
+func TestServeHTTP_RefusesEncodedSlashAndNUL(t *testing.T) {
+	sock, ch := newTestUpstream(t)
+	targets := []string{
+		"/_db/x/_api/gharial/g%2F..%2F..%2Fuser%2Fhades",
+		"/_db/x/_api/gharial/g%2f..%2f..%2fuser%2fhades",
+		"/_db/x/_api/document/c/k%00",
+		"/_db/x/_api/transaction%2Fbegin",
+		"/_api%2fuser",
+	}
+	for _, name := range []string{"ro", "rw"} {
+		allow := AllowFunc(AllowReadOnly)
+		if name == "rw" {
+			allow = AllowReadWrite
+		}
+		p := NewUnixReverseProxy(sock, allow)
+		for _, target := range targets {
+			for _, method := range []string{http.MethodGet, http.MethodDelete} {
+				t.Run(name+" "+method+" "+target, func(t *testing.T) {
+					rec := httptest.NewRecorder()
+					p.ServeHTTP(rec, httptest.NewRequest(method, target, nil))
+					if rec.Code != http.StatusForbidden {
+						t.Errorf("status = %d, want 403", rec.Code)
+					}
+					assertNothingUpstream(t, ch)
+				})
+			}
+		}
+	}
+}
+
+func TestRoutes_NestedDatabaseRefused(t *testing.T) {
+	cases := []routeCase{
+		{http.MethodGet, "/_db/x/_db/y/_api/collection", ""},
+		{http.MethodGet, "/_db/x/_db/_system/_api/user", ""},
+		{http.MethodPost, "/_db/x/_db/y/_api/gharial", `{"name":"g"}`},
+		{http.MethodPost, "/_db/x/_db/_system/_api/database", goodCreateDatabaseBody},
+	}
+	t.Run("rwproxy", func(t *testing.T) { assertRefused(t, AllowReadWrite, cases) })
+	t.Run("roproxy", func(t *testing.T) { assertRefused(t, AllowReadOnly, cases) })
+}
+
+func withEncoding(method, path, body, encoding string) *http.Request {
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req.ContentLength = int64(len(body))
+	if encoding != "" {
+		req.Header.Set("Content-Encoding", encoding)
+	}
+	return req
+}
+
+// ArangoDB decompresses request bodies, so a compressed cursor body would be
+// scanned as opaque bytes while ArangoDB runs the query inside. Any encoding
+// but identity is refused before a body is read.
+func TestRoutes_ContentEncodingRefused(t *testing.T) {
+	for _, enc := range []string{"gzip", "deflate", "br", "GZIP", "identity, gzip", "x-gzip"} {
+		for _, c := range []routeCase{
+			{http.MethodPost, "/_api/cursor", readQuery},
+			{http.MethodPost, "/_db/x/_api/cursor", readQuery},
+			{http.MethodGet, "/_db/x/_api/collection", ""},
+			{http.MethodPost, "/_db/x/_api/document/c", `{"a":1}`},
+			{http.MethodPost, "/_api/database", goodCreateDatabaseBody},
+		} {
+			for _, name := range []string{"ro", "rw"} {
+				allow := AllowFunc(AllowReadOnly)
+				if name == "rw" {
+					allow = AllowReadWrite
+				}
+				t.Run(name+" "+enc+" "+c.name(), func(t *testing.T) {
+					if err := allow(withEncoding(c.method, c.path, c.body, enc), noReadPeeker(t)); err == nil {
+						t.Errorf("Content-Encoding %q should be refused", enc)
+					}
+				})
+			}
+		}
+	}
+	for _, enc := range []string{"identity", "Identity", " identity "} {
+		t.Run("identity allowed "+enc, func(t *testing.T) {
+			if err := AllowReadOnly(withEncoding(http.MethodPost, "/_api/cursor", readQuery, enc), limitPeeker(readQuery)); err != nil {
+				t.Errorf("roproxy: %v", err)
+			}
+			if err := AllowReadWrite(withEncoding(http.MethodPost, "/_api/cursor", readQuery, enc), limitPeeker(readQuery)); err != nil {
+				t.Errorf("rwproxy: %v", err)
+			}
+		})
+	}
+}
+
+func TestServeHTTP_GzipSystemCursorRefused(t *testing.T) {
+	sock, ch := newTestUpstream(t)
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	_, _ = zw.Write([]byte(writeQuery))
+	_ = zw.Close()
+	for _, allow := range []AllowFunc{AllowReadOnly, AllowReadWrite} {
+		p := NewUnixReverseProxy(sock, allow)
+		req := withEncoding(http.MethodPost, "/_api/cursor", buf.String(), "gzip")
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("status = %d, want 403", rec.Code)
+		}
+		assertNothingUpstream(t, ch)
+	}
+}
+
+// A cursor body the proxy cannot read as one JSON object is refused, rather
+// than scanned as raw bytes that ArangoDB might read differently.
+func TestRoutes_CursorScanFailsClosed(t *testing.T) {
+	bad := []string{
+		`not json`,
+		`[{"query":"RETURN 1"}]`,
+		`"RETURN 1"`,
+		`{"query":"RETURN 1"} {"query":"INSERT {} INTO c"}`,
+		`{"query":"RETURN 1"`,
+		`{"query":1}`,
+		"{\"query\":\"RETURN 1\",\"x\":\"\xff\"}",
+	}
+	var refused []routeCase
+	for _, b := range bad {
+		refused = append(refused,
+			routeCase{http.MethodPost, "/_api/cursor", b},
+			routeCase{http.MethodPost, "/_db/_system/_api/cursor", b},
+		)
+	}
+	// Creating a cursor needs a body.
+	refused = append(refused, onSystem(http.MethodPost, "/_api/cursor", "")...)
+	t.Run("rwproxy", func(t *testing.T) { assertRefused(t, AllowReadWrite, refused) })
+	t.Run("roproxy", func(t *testing.T) { assertRefused(t, AllowReadOnly, refused) })
+
+	// Continuations: HADES sends {} and other clients may send nothing.
+	allowed := []routeCase{
+		{http.MethodPost, "/_api/cursor/123", `{}`},
+		{http.MethodPost, "/_api/cursor/123", ""},
+		{http.MethodPost, "/_db/_system/_api/cursor/123", ""},
+		{http.MethodPost, "/_api/cursor", `{"query":"RETURN 1","bindVars":{"q":"INSERT"}}`},
+	}
+	t.Run("rwproxy allowed", func(t *testing.T) { assertAllowed(t, AllowReadWrite, allowed) })
+	t.Run("roproxy allowed", func(t *testing.T) { assertAllowed(t, AllowReadOnly, allowed) })
 }

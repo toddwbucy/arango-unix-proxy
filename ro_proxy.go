@@ -60,6 +60,9 @@ func RunReadOnlyProxy() error {
 // /_admin; otherwise a stray slash or an encoded character could reach the
 // user list past refuseUserAndAdmin.
 func AllowReadOnly(r *http.Request, peek BodyPeeker) error {
+	if err := refuseContentEncoding(r); err != nil {
+		return err
+	}
 	p, err := parseAPIPath(r)
 	if err != nil {
 		return err
@@ -81,6 +84,10 @@ func allowReadOnlyParsed(r *http.Request, p parsedPath, peek BodyPeeker, cursorP
 			body, err := peek(cursorPeekLimit)
 			if err != nil {
 				return err
+			}
+			// Reading the next batch needs no body; creating a cursor does.
+			if len(bytes.TrimSpace(body)) == 0 && p.isCursorContinuation() {
+				return nil
 			}
 			return scanReadOnlyCursor(body)
 		}
