@@ -2,13 +2,16 @@ package proxy
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -553,4 +556,119 @@ func TestServeHTTP_FailedBodyReadIs413(t *testing.T) {
 		t.Errorf("upstream received a request: %+v", got)
 	case <-time.After(200 * time.Millisecond):
 	}
+}
+
+func TestServeHTTP_RefusalHeader(t *testing.T) {
+	sock, ch := newTestUpstream(t)
+	p := NewUnixReverseProxy(sock, AllowReadOnly)
+
+	req := httptest.NewRequest(http.MethodDelete, "/_db/x/_api/document/c/k", nil)
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", rec.Code)
+	}
+	if got := rec.Header().Get("X-Arango-Proxy"); got != "refused" {
+		t.Errorf("X-Arango-Proxy = %q, want %q", got, "refused")
+	}
+	// The body text is unchanged: the allow function's error, as before.
+	wantErr := AllowReadOnly(httptest.NewRequest(http.MethodDelete, "/_db/x/_api/document/c/k", nil), nil)
+	if wantErr == nil || strings.TrimSpace(rec.Body.String()) != wantErr.Error() {
+		t.Errorf("body = %q, want %v", rec.Body.String(), wantErr)
+	}
+	select {
+	case got := <-ch:
+		t.Errorf("upstream received a refused request: %+v", got)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func TestServeHTTP_UpstreamUnavailableHeader(t *testing.T) {
+	// Nothing listens on this path.
+	sock := filepath.Join(t.TempDir(), "none.sock")
+	p := NewUnixReverseProxy(sock, AllowReadOnly)
+
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/_api/version", nil))
+
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", rec.Code)
+	}
+	if got := rec.Header().Get("X-Arango-Proxy"); got != "upstream-unavailable" {
+		t.Errorf("X-Arango-Proxy = %q, want %q", got, "upstream-unavailable")
+	}
+}
+
+func TestApplySocketSettings(t *testing.T) {
+	cur, err := user.Current()
+	if err != nil {
+		t.Skipf("no current user: %v", err)
+	}
+	grp, err := user.LookupGroupId(cur.Gid)
+	if err != nil {
+		t.Skipf("no group for gid %s: %v", cur.Gid, err)
+	}
+	newFile := func(t *testing.T) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "s.sock")
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	t.Run("mode and group", func(t *testing.T) {
+		path := newFile(t)
+		t.Setenv("LISTEN_SOCKET_MODE", "0660")
+		t.Setenv("LISTEN_SOCKET_GROUP", grp.Name)
+		if err := ApplySocketSettings(path, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o660 {
+			t.Errorf("mode = %o, want 660", fi.Mode().Perm())
+		}
+		if gid := fmt.Sprint(fi.Sys().(*syscall.Stat_t).Gid); gid != cur.Gid {
+			t.Errorf("gid = %s, want %s", gid, cur.Gid)
+		}
+	})
+
+	t.Run("default mode when unset", func(t *testing.T) {
+		path := newFile(t)
+		t.Setenv("LISTEN_SOCKET_MODE", "")
+		t.Setenv("LISTEN_SOCKET_GROUP", "")
+		if err := ApplySocketSettings(path, 0o640); err != nil {
+			t.Fatal(err)
+		}
+		fi, _ := os.Stat(path)
+		if fi.Mode().Perm() != 0o640 {
+			t.Errorf("mode = %o, want 640", fi.Mode().Perm())
+		}
+	})
+
+	t.Run("bad mode names the value", func(t *testing.T) {
+		for _, bad := range []string{"rw", "0999", "1777", "-1"} {
+			path := newFile(t)
+			t.Setenv("LISTEN_SOCKET_MODE", bad)
+			t.Setenv("LISTEN_SOCKET_GROUP", "")
+			err := ApplySocketSettings(path, 0o600)
+			if err == nil || !strings.Contains(err.Error(), bad) {
+				t.Errorf("mode %q: err = %v, want one naming the value", bad, err)
+			}
+		}
+	})
+
+	t.Run("unknown group names the value", func(t *testing.T) {
+		path := newFile(t)
+		t.Setenv("LISTEN_SOCKET_MODE", "")
+		t.Setenv("LISTEN_SOCKET_GROUP", "no-such-group-a4")
+		err := ApplySocketSettings(path, 0o600)
+		if err == nil || !strings.Contains(err.Error(), "no-such-group-a4") {
+			t.Errorf("err = %v, want one naming the group", err)
+		}
+	})
 }

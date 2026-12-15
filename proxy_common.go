@@ -12,8 +12,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/user"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,7 +33,9 @@ const (
 	DefaultRWListenSocket = "/run/arango-proxy/readwrite.sock"
 
 	// ROSocketPermissions are the default permissions for read-only sockets.
-	ROSocketPermissions = 0o640
+	// 0640 never let a group member connect: connecting to a Unix socket
+	// needs write permission on it.
+	ROSocketPermissions = 0o660
 
 	// RWSocketPermissions are the default permissions for read-write sockets.
 	RWSocketPermissions = 0o600
@@ -185,6 +189,8 @@ func (p *UnixReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if r.Body != nil && !bodyConsumed {
 			_ = r.Body.Close()
 		}
+		// HADES tells the proxy's refusals from ArangoDB's own 403s by this header.
+		w.Header().Set("X-Arango-Proxy", "refused")
 		http.Error(w, err.Error(), http.StatusForbidden)
 		return
 	}
@@ -216,6 +222,7 @@ func (p *UnixReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := p.client.Do(upstreamReq)
 	if err != nil {
+		w.Header().Set("X-Arango-Proxy", "upstream-unavailable")
 		http.Error(w, fmt.Sprintf("upstream error: %v", err), http.StatusBadGateway)
 		return
 	}
@@ -304,11 +311,37 @@ func EnsureParentDir(path string) error {
 	return os.MkdirAll(dir, 0o750)
 }
 
-// EnsureSocketMode sets the permissions on a socket file.
-func EnsureSocketMode(path string, mode os.FileMode) {
-	if err := os.Chmod(path, mode); err != nil {
-		log.Fatalf("failed to chmod %s: %v", path, err)
+// ApplySocketSettings sets the mode and group of a listening socket. The mode
+// is LISTEN_SOCKET_MODE (octal) or defaultMode; the group is
+// LISTEN_SOCKET_GROUP (a name) or left as it is. A bad value or a failed
+// change is an error naming the value, so the proxy exits at startup instead
+// of serving on a socket nobody expected.
+func ApplySocketSettings(path string, defaultMode os.FileMode) error {
+	mode := defaultMode
+	if v := os.Getenv("LISTEN_SOCKET_MODE"); v != "" {
+		m, err := strconv.ParseUint(v, 8, 32)
+		if err != nil || m > 0o777 {
+			return fmt.Errorf("LISTEN_SOCKET_MODE %q is not an octal mode between 0 and 0777", v)
+		}
+		mode = os.FileMode(m)
 	}
+	if err := os.Chmod(path, mode); err != nil {
+		return fmt.Errorf("failed to chmod %s to %04o: %w", path, mode, err)
+	}
+	if name := os.Getenv("LISTEN_SOCKET_GROUP"); name != "" {
+		grp, err := user.LookupGroup(name)
+		if err != nil {
+			return fmt.Errorf("LISTEN_SOCKET_GROUP %q: %w", name, err)
+		}
+		gid, err := strconv.Atoi(grp.Gid)
+		if err != nil {
+			return fmt.Errorf("LISTEN_SOCKET_GROUP %q has non-numeric gid %q", name, grp.Gid)
+		}
+		if err := os.Chown(path, -1, gid); err != nil {
+			return fmt.Errorf("failed to change group of %s to %q (the proxy user must be a member): %w", path, name, err)
+		}
+	}
+	return nil
 }
 
 // GetEnv returns the value of an environment variable or a fallback default.

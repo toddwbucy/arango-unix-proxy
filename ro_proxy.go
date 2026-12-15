@@ -40,7 +40,10 @@ func RunReadOnlyProxy() error {
 	if err != nil {
 		return fmt.Errorf("failed to listen on %s: %w", listenSocket, err)
 	}
-	EnsureSocketMode(listenSocket, ROSocketPermissions)
+	if err := ApplySocketSettings(listenSocket, ROSocketPermissions); err != nil {
+		_ = listener.Close()
+		return err
+	}
 
 	server := NewServerWithTimeouts(LogRequests(proxy))
 
