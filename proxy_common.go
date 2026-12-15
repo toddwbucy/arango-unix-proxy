@@ -132,6 +132,9 @@ func newUnixTransport(socketPath string) *http.Transport {
 func (p *UnixReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var cachedBody []byte
 	bodyConsumed := false
+	// A failed read leaves a cut body; forwarding it would send ArangoDB a
+	// request that differs from what the client wrote.
+	bodyReadFailed := false
 
 	bodyReader := func(limit int64) ([]byte, error) {
 		if bodyConsumed {
@@ -144,6 +147,7 @@ func (p *UnixReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			bodyConsumed = true
 		}()
+		bodyReadFailed = true
 
 		// Enforce maximum body size limit to prevent memory exhaustion
 		effectiveLimit := limit
@@ -157,8 +161,10 @@ func (p *UnixReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_ = r.Body.Close()
 			return nil, err
 		}
+		bodyReadFailed = false
 		if lr.N <= 0 {
 			_ = r.Body.Close()
+			bodyReadFailed = true
 			return nil, fmt.Errorf("request body exceeds inspection limit (%d bytes)", effectiveLimit)
 		}
 
@@ -169,7 +175,15 @@ func (p *UnixReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return cachedBody, nil
 	}
 
-	if err := p.allowFunc(r, bodyReader); err != nil {
+	allowErr := p.allowFunc(r, bodyReader)
+	if bodyReadFailed {
+		if r.Body != nil {
+			_ = r.Body.Close()
+		}
+		http.Error(w, "request body could not be read in full", http.StatusRequestEntityTooLarge)
+		return
+	}
+	if err := allowErr; err != nil {
 		// Ensure body is closed on early return to prevent resource leaks
 		if r.Body != nil && !bodyConsumed {
 			_ = r.Body.Close()
@@ -195,6 +209,10 @@ func (p *UnixReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	copyHeaders(upstreamReq.Header, r.Header)
 	if bodyConsumed {
 		upstreamReq.ContentLength = int64(len(cachedBody))
+	} else {
+		// NewRequest cannot size an arbitrary reader and would send it
+		// chunked; keep the client's length (-1 stays chunked).
+		upstreamReq.ContentLength = r.ContentLength
 	}
 
 	resp, err := p.client.Do(upstreamReq)

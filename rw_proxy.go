@@ -5,6 +5,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"strings"
 )
 
 // AllowedRWAPIPaths are the API paths that the read-write proxy allows
@@ -48,6 +49,12 @@ func RunReadWriteProxy() error {
 // It allows all read-only operations plus document CRUD, import, collection,
 // and index management operations.
 func AllowReadWrite(r *http.Request, peek BodyPeeker) error {
+	// Cursor POSTs on a non-_system database are allowed by method and path
+	// alone. The body is never read, so a large query cannot be cut by a peek.
+	if r.Method == http.MethodPost && IsCursorPath(r.URL.Path) && cursorDatabase(r.URL.Path) != "" && cursorDatabase(r.URL.Path) != "_system" {
+		return nil
+	}
+
 	// First check if the read-only policy allows it
 	if err := AllowReadOnly(r, peek); err == nil {
 		return nil
@@ -77,4 +84,15 @@ func AllowReadWrite(r *http.Request, peek BodyPeeker) error {
 	}
 
 	return fmt.Errorf("method %s not permitted on %s", r.Method, path)
+}
+
+// cursorDatabase returns the database named by a /_db/{name}/ prefix, or ""
+// when the path has none.
+func cursorDatabase(path string) string {
+	rest, ok := strings.CutPrefix(path, "/_db/")
+	if !ok {
+		return ""
+	}
+	name, _, _ := strings.Cut(rest, "/")
+	return name
 }

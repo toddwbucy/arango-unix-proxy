@@ -439,7 +439,7 @@ func TestServeHTTP_LargeCursorBodyArrivesWhole(t *testing.T) {
 	sock, ch := newTestUpstream(t)
 	p := NewUnixReverseProxy(sock, AllowReadWrite)
 
-	// 200 KiB of valid JSON, past the 128 KiB peek that AllowReadOnly makes.
+	// 200 KiB of valid JSON, past the 128 KiB peek AllowReadOnly makes; it arrives whole because rwproxy does not read non-_system cursor bodies at all.
 	body := []byte(`{"query":"FOR d IN c RETURN d","bindVars":{"pad":"` +
 		strings.Repeat("x", 200*1024) + `"}}`)
 	req := httptest.NewRequest(http.MethodPost, "/_db/x/_api/cursor", bytes.NewReader(body))
@@ -447,6 +447,9 @@ func TestServeHTTP_LargeCursorBodyArrivesWhole(t *testing.T) {
 	rec := httptest.NewRecorder()
 	p.ServeHTTP(rec, req)
 
+	if rec.Code != http.StatusOK {
+		t.Errorf("status = %d, want 200", rec.Code)
+	}
 	got := recvCaptured(t, ch)
 	if !bytes.Equal(got.Body, body) {
 		t.Errorf("upstream body cut: got %d bytes, want %d", len(got.Body), len(body))
